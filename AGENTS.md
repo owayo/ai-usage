@@ -730,9 +730,9 @@ a GitHub Release, and rewrites `Formula/ai-usage.rb` in the
 `owayo/homebrew-ai-usage` tap to point at the archive (macOS only, no
 bottles). The tap push uses a GitHub App token (see the comments in
 `release.yml`); without the App settings `update-homebrew` warns and skips
-instead of failing the release. The README's badge, install, development, and
-license blocks between `<!-- standard:*:start/end -->` markers are generated —
-change the facts (workflows, Makefile, Cargo.toml) rather than the text. Never
+instead of failing the release. The README's badges, installation and license blocks and the command tables
+in [Development](docs/development.md) and [開発](docs/development.ja.md) are generated.
+Update the source workflows, Makefile or Cargo.toml before regenerating them. Never
 commit personal paths, emails, org names, or live tokens / secrets — use `~` /
 `$HOME` placeholders in docs and examples.
 
@@ -742,3 +742,7 @@ commit personal paths, emails, org names, or live tokens / secrets — use `~` /
 live in `src/lib.rs`; `src/embedding.rs` exposes the typed application API described
 in README. Keep fetch/credential/Markdown logic shared with the CLI. Embedding must
 not parse host arguments, print results, install process-global handlers, or exit.
+
+## Architecture decisions
+
+Record each significant design decision in a numbered file under `docs/adr/`. Include the rationale and review conditions, then add its number, linked title and status to the [index](docs/adr/README.md).

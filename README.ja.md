@@ -50,6 +50,7 @@
 
 ## 動作環境
 
+- **OS**: Apple Silicon 搭載の Mac で動作します。
 - **ブラウザ**: ブラウザ認証プロバイダ用の Google Chrome (Claude / Codex / PixelLab にサインイン済み)。下記の OAuth 認証プロバイダのみを使う場合は Chrome は不要 — 見つからない場合はその旨を stderr に出し、残りのプロバイダを表示する
 - **ソースからのビルド**: [`wreq`](https://crates.io/crates/wreq) の BoringSSL のビルドには Rust と CMake が必要。`make setup` が `mise.toml` の固定版を導入します。直接 `cargo install` する場合は CMake を `PATH` に用意してください (例: `brew install cmake`)
 - **任意**: Antigravity 使用量には Antigravity.app、`agy` CLI、または `~/.gemini` の OAuth トークンが必要。トークン更新にはアプリの OAuth クライアント情報、または [動作の仕組み](docs/architecture.ja.md) に記載した環境変数も必要
@@ -74,11 +75,11 @@ cargo install --git https://github.com/owayo/ai-usage --locked
 
 ### GitHub Releases から
 
-[Releases](https://github.com/owayo/ai-usage/releases/latest) から自分の環境のアーカイブを取得して展開し、`ai-usage` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
+[Releases](https://github.com/owayo/ai-usage/releases/latest) から自分の環境のアーカイブを取得して展開し、`ai-usage` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<バージョン>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| macOS (Apple Silicon) | `ai-usage-<版>-aarch64-apple-darwin.tar.gz` |
+| macOS (Apple Silicon) | `ai-usage-<バージョン>-aarch64-apple-darwin.tar.gz` |
 
 macOS でブラウザから取得した場合は、実行の前に隔離属性を外します: `xattr -d com.apple.quarantine ai-usage`。
 
@@ -161,7 +162,7 @@ ai-usage --sort weekly-usage      # リミットに近い順
 ai-usage --sort weekly-reset      # リセットが近い順 (--tui の既定)
 ```
 
-TUI はアカウントごとに見出しを置き、その下に `5h` / `1d` / `1w` / `1m` の使用率バーとリセットまでの時間を枠ごとに表示します。statusline と[色分けの基準](#色分け)を共有します。手動リセットは残回数と付与分ごとの有効期限を表示します。`↑` / `↓` または `j` / `k` でスクロールし、`q` / `Esc` / `Ctrl+C` で終了します。使用量を1分ごとに自動取得します。`--tui --input <PATH>` は保存済み `--json` ファイルを1分ごとに読み直し、ネットワークに接続しません。Grok は Free アカウントの現在の使用量を返しません。Grok CLI が直近24時間にモデル別の Free 枠で拒否されていれば、TUI はそのモデルの使用量を `usage unknown` と書きます。次の行には、拒否からの経過時間と日時、サーバーが返したトークン数を添えます。この記録は過去の拒否を示すもので、現在の残量ではありません。
+TUI はアカウントごとに見出しを置き、その下に `5h` / `1d` / `1w` / `1m` の使用率バーとリセットまでの時間を枠ごとに表示します。statusline と[色分けの基準](#色分け)を共有します。手動リセットは残回数と付与分ごとの有効期限を表示します。`↑` / `↓` または `j` / `k` でスクロールし、`q` / `Esc` / `Ctrl` + `C` で終了します。使用量を1分ごとに自動取得します。`--tui --input <PATH>` は保存済み `--json` ファイルを1分ごとに読み直し、ネットワークに接続しません。Grok は Free アカウントの現在の使用量を返しません。Grok CLI が直近24時間にモデル別の Free 枠で拒否されていれば、TUI はそのモデルの使用量を `usage unknown` と書きます。次の行には、拒否からの経過時間と日時、サーバーが返したトークン数を添えます。この記録は過去の拒否を示すもので、現在の残量ではありません。
 
 `--sort` を省くと、TUI (`--tui --input` を含む) はアカウントを `weekly-reset` の順に並べます。長期枠 (週次または月次) のリセットが近いアカウントほど上に来ます。リセット時刻が分からないアカウントと、取得に失敗したアカウントは末尾に置きます。`--sort provider` を付けると、テーブルと同じ取得順に戻ります。アカウント一覧の見出しには、`Accounts · from 1/5 · sort: weekly-reset` のように今の並び順を表示します。
 
@@ -284,38 +285,9 @@ let json = serde_json::to_string(&snapshot)?;
 
 macOSアプリがシステムSQLiteを使っている場合は、依存指定の `default-features = false` で`bundled-sqlite` を無効にしてください。既定のCLIビルドは従来どおりSQLiteを同梱します。CLIのエントリは `run_cli` で、ライブラリの取得APIから呼ぶ必要はありません。
 
-## 開発
+## 関連資料
 
-<!-- standard:dev:start -->
-[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
-
-```bash
-make setup   # ツールチェーン (mise) と依存を取得する
-make ci      # CI と同じ検査 (書き換えない)
-```
-
-| コマンド | 説明 |
-|---|---|
-| `make setup` | ツールチェーン (mise) と依存を取得する |
-| `make build` | デバッグ版をビルドする |
-| `make release` | リリース版をビルドする |
-| `make run` | デバッグ版を実行する (引数は ARGS="...") |
-| `make test` | テストを実行する |
-| `make lint` | clippy を警告ゼロで通す |
-| `make fmt` | コードを整形する (書き換える) |
-| `make fmt-check` | 整形済みかを確かめる (書き換えない) |
-| `make check` | 整形と静的検査 (書き換えない) |
-| `make ci` | CI と同じ検査 (書き換えない) |
-| `make install` | リリース版を INSTALL_PATH (既定 /usr/local/bin) に入れる |
-| `make uninstall` | INSTALL_PATH から取り除く |
-| `make clean` | ビルド成果物を消す |
-
-`make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
-<!-- standard:dev:end -->
-
-`make setup` は Rust と CMake を mise で導入します。`make deps` も固定版 CMake を確認します。`SYSTEM_TOOLS=1` を指定した場合は `PATH` 上の CMake を使い、未導入なら Homebrew で導入します。
-
-確認した不具合、再現条件、回帰テストは [保守レビュー記録](docs/maintenance.ja.md) にまとめています。
+ビルドとテストの手順、保守記録は[開発ガイド](docs/development.ja.md)にまとめています。
 
 ## ライセンス
 

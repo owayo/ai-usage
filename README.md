@@ -50,6 +50,7 @@ It reads each Chrome profile's session straight from the browser, so it can repo
 
 ## Requirements
 
+- **OS**: macOS on Apple Silicon
 - **Browser**: Google Chrome (signed into Claude, Codex, and/or PixelLab) for browser-backed providers. Chrome is optional if you only use the OAuth-backed providers below — when it is missing, `ai-usage` notes it on stderr and reports the remaining providers
 - **Build from source**: Rust and CMake are required for the BoringSSL build inside [`wreq`](https://crates.io/crates/wreq). `make setup` installs the versions pinned in `mise.toml`. A direct `cargo install` needs CMake on `PATH` (for example, `brew install cmake`)
 - **Optional**: Antigravity app, `agy` CLI, or `~/.gemini` OAuth token for Antigravity usage. Refreshing a token also needs the app's OAuth client or the environment overrides described in [Architecture](docs/architecture.md)
@@ -161,7 +162,7 @@ ai-usage --sort weekly-usage      # closest to the cap first
 ai-usage --sort weekly-reset      # soonest reset first (default for --tui)
 ```
 
-The TUI groups quota bars under each account heading, with each window labeled `5h`, `1d`, `1w`, or `1m` and its reset countdown beside it. It shares the statusline's [color rules](#colors). Manual resets include each grant's expiry. Use `↑` / `↓` or `j` / `k` to scroll, and `q` / `Esc` / `Ctrl+C` to quit. Usage refreshes every minute. `--tui --input <PATH>` rereads the saved `--json` file every minute without network access. Grok does not report current usage for Free accounts. If the Grok CLI was refused by a model's free limit within the last 24 hours, the TUI writes that model's usage as `usage unknown`. The next line gives the refusal's age and time and the token counts the server reported. The record shows a past refusal, not the current remaining quota.
+The TUI groups quota bars under each account heading, with each window labeled `5h`, `1d`, `1w`, or `1m` and its reset countdown beside it. It shares the statusline's [color rules](#colors). Manual resets include each grant's expiry. Use `↑` / `↓` or `j` / `k` to scroll, and `q` / `Esc` / `Ctrl` + `C` to quit. Usage refreshes every minute. `--tui --input <PATH>` rereads the saved `--json` file every minute without network access. Grok does not report current usage for Free accounts. If the Grok CLI was refused by a model's free limit within the last 24 hours, the TUI writes that model's usage as `usage unknown`. The next line gives the refusal's age and time and the token counts the server reported. The record shows a past refusal, not the current remaining quota.
 
 Without `--sort`, the TUI (including `--tui --input`) orders accounts by `weekly-reset`. The account whose long window (weekly or monthly) resets soonest comes first, and accounts with no known reset time or a failed fetch come last. `--sort provider` restores the fetch order, the same order as the table. The account list title shows the order in use, for example `Accounts · from 1/5 · sort: weekly-reset`.
 
@@ -284,38 +285,9 @@ let json = serde_json::to_string(&snapshot)?;
 
 Call it on a background worker after an explicit user action: macOS may ask for Keychain access. Credentials are not written back; the existing usage cache is read and written. Set `default-features = false` in the Cargo dependency to disable `bundled-sqlite` when the host application already uses system SQLite. Default CLI builds continue to bundle SQLite. `run_cli` remains the CLI entry point and is not needed by embedding callers.
 
-## Development
+## Further reading
 
-<!-- standard:dev:start -->
-Requires [mise](https://mise.jdx.dev/). Tool versions are pinned in `mise.toml`.
-
-```bash
-make setup   # Install the toolchain (mise) and dependencies
-make ci      # Run the same checks as CI (no changes)
-```
-
-| Command | Description |
-|---|---|
-| `make setup` | Install the toolchain (mise) and dependencies |
-| `make build` | Build a debug binary |
-| `make release` | Build a release binary |
-| `make run` | Run the debug binary (arguments via ARGS="...") |
-| `make test` | Run the tests |
-| `make lint` | Run clippy with warnings as errors |
-| `make fmt` | Format the code (rewrites files) |
-| `make fmt-check` | Check the formatting (no changes) |
-| `make check` | Run fmt-check and lint (no changes) |
-| `make ci` | Run the same checks as CI (no changes) |
-| `make install` | Install the release binary to INSTALL_PATH (default /usr/local/bin) |
-| `make uninstall` | Remove the binary from INSTALL_PATH |
-| `make clean` | Remove build artifacts |
-
-Run `make` to list every target. Releases are published from GitHub Actions (**Actions → Release → Run workflow**).
-<!-- standard:dev:end -->
-
-`make setup` installs both Rust and CMake through mise. `make deps` ensures the pinned CMake is available; with `SYSTEM_TOOLS=1`, it uses the CMake on `PATH` or installs it through Homebrew when missing.
-
-The [maintenance review record](docs/maintenance.md) documents confirmed bugs, reproduction conditions, and regression coverage.
+See the [development guide](docs/development.md) for build and test commands and maintenance records.
 
 ## License
 
