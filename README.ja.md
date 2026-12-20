@@ -66,7 +66,7 @@ brew install owayo/ai-usage/ai-usage
 
 ### Cargo
 
-Rust 1.98 以上が必要です。
+Rust 1.99 以上が必要です。
 
 ```bash
 cargo install --git https://github.com/owayo/ai-usage --locked
@@ -74,12 +74,11 @@ cargo install --git https://github.com/owayo/ai-usage --locked
 
 ### GitHub Releases から
 
-[Releases](https://github.com/owayo/ai-usage/releases/latest) から自分の環境のアーカイブを取得して展開し、`ai-usage` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS` も添付しています。
+[Releases](https://github.com/owayo/ai-usage/releases/latest) から自分の環境のアーカイブを取得して展開し、`ai-usage` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| macOS (Intel) | `ai-usage-x86_64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `ai-usage-aarch64-apple-darwin.tar.gz` |
+| macOS (Apple Silicon) | `ai-usage-<版>-aarch64-apple-darwin.tar.gz` |
 
 macOS でブラウザから取得した場合は、実行の前に隔離属性を外します: `xattr -d com.apple.quarantine ai-usage`。
 
@@ -271,6 +270,20 @@ Anthropic / OpenAI / Google / PixelLab / xAI への認証付き使用量リク�
 
 **Antigravity** (Google の `agy` CLI / IDE) の使用量対応は、[CodexBar](https://github.com/steipete/CodexBar) の Antigravity プロバイダ実装 ([実装メモ](https://github.com/steipete/CodexBar/blob/main/docs/antigravity.md)) を参考にしています。
 
+## アプリケーションへの組み込み
+
+RustのライブラリAPIは `ai_usage::embedding::collect` です。呼び出し元のTokioランタイムで`CollectOptions` を渡すと、既存のJSON形式の `report` と `warnings` を返します。ホストのコマンドライン引数を読まず、CLIの描画やランタイムの生成は行いません。設定・認証・共有キャッシュ・各サービスの取得処理はCLIと共通です。利用者の操作に応じてバックグラウンドで呼び出してください。初回にKeychainのアクセス確認が出る場合があります。資格情報の書き戻しは行いませんが、既存の共有キャッシュは読み書きします。
+
+```rust,no_run
+# async fn example() -> anyhow::Result<()> {
+let snapshot = ai_usage::embedding::collect(Default::default()).await?;
+let json = serde_json::to_string(&snapshot)?;
+# Ok(())
+# }
+```
+
+macOSアプリがシステムSQLiteを使っている場合は、依存指定の `default-features = false` で`bundled-sqlite` を無効にしてください。既定のCLIビルドは従来どおりSQLiteを同梱します。CLIのエントリは `run_cli` で、ライブラリの取得APIから呼ぶ必要はありません。
+
 ## 開発
 
 <!-- standard:dev:start -->
@@ -309,24 +322,3 @@ make ci      # CI と同じ検査 (書き換えない)
 <!-- standard:license:start -->
 [MIT](LICENSE)
 <!-- standard:license:end -->
-
-## アプリケーションへの組み込み
-
-RustのライブラリAPIは `ai_usage::embedding::collect` です。呼び出し元のTokioランタイムで
-`CollectOptions` を渡すと、既存のJSON形式の `report` と `warnings` を返します。
-ホストのコマンドライン引数を読まず、CLIの描画やランタイムの生成は行いません。
-設定・認証・共有キャッシュ・各サービスの取得処理はCLIと共通です。利用者の操作に応じて
-バックグラウンドで呼び出してください。初回にKeychainのアクセス確認が出る場合があります。
-資格情報の書き戻しは行いませんが、既存の共有キャッシュは読み書きします。
-
-```rust,no_run
-# async fn example() -> anyhow::Result<()> {
-let snapshot = ai_usage::embedding::collect(Default::default()).await?;
-let json = serde_json::to_string(&snapshot)?;
-# Ok(())
-# }
-```
-
-macOSアプリがシステムSQLiteを使っている場合は、依存指定の `default-features = false` で
-`bundled-sqlite` を無効にしてください。既定のCLIビルドは従来どおりSQLiteを同梱します。
-CLIのエントリは `run_cli` で、ライブラリの取得APIから呼ぶ必要はありません。

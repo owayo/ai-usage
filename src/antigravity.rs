@@ -9,7 +9,7 @@
 //!      `cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` を呼ぶ。実行中の
 //!      プロセスなしで使えるが、Gemini の per-model 日次 quota に限られる。
 //!
-//! Claude/Codex と違って Chrome Cookie ではない。詳細は CLAUDE.md と
+//! Claude/Codex と違って Chrome Cookie ではない。詳細は AGENTS.md と
 //! <https://github.com/steipete/CodexBar/blob/main/docs/antigravity.md>.
 
 use std::path::{Path, PathBuf};
@@ -871,7 +871,7 @@ mod tests {
 
     #[test]
     fn bucket_to_window_reads_nested_remaining_shape() {
-        // CLAUDE.md にある `{remaining:{remainingFraction}}` 形を読めること。
+        // AGENTS.md にある `{remaining:{remainingFraction}}` 形を読めること。
         let b = json!({
             "remaining": {"remainingFraction": 0.2},
             "resetTime": "2026-06-15T06:28:32Z"

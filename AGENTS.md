@@ -722,12 +722,12 @@ path is working (the OAuth fallback collapses to a single Gemini row).
 ## Repo hygiene
 
 The GitHub repo is public and MIT-licensed. CI (`.github/workflows/ci.yml`)
-runs `make setup` + `make ci` on macOS, then builds both Apple Darwin targets.
+runs `make setup` + `make ci` on macOS, then builds for Apple Silicon.
 The release workflow (`release.yml`) is `workflow_dispatch` — it bumps
 `Cargo.toml` to a `YY.M.NNN` version (numbered in JST), tags it, builds
-`x86_64` / `aarch64` Apple Darwin tarballs, attaches them with `SHA256SUMS` to
+the Apple Silicon archive, attaches it with `SHA256SUMS-<version>.txt` to
 a GitHub Release, and rewrites `Formula/ai-usage.rb` in the
-`owayo/homebrew-ai-usage` tap to point at those tarballs (macOS only, no
+`owayo/homebrew-ai-usage` tap to point at the archive (macOS only, no
 bottles). The tap push uses a GitHub App token (see the comments in
 `release.yml`); without the App settings `update-homebrew` warns and skips
 instead of failing the release. The README's badge, install, development, and

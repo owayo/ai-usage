@@ -66,7 +66,7 @@ brew install owayo/ai-usage/ai-usage
 
 ### Cargo
 
-Requires Rust 1.98 or later.
+Requires Rust 1.99 or later.
 
 ```bash
 cargo install --git https://github.com/owayo/ai-usage --locked
@@ -74,12 +74,11 @@ cargo install --git https://github.com/owayo/ai-usage --locked
 
 ### From GitHub Releases
 
-Download the archive for your platform from [Releases](https://github.com/owayo/ai-usage/releases/latest), extract it, and put `ai-usage` on your `PATH`. Each release also includes `SHA256SUMS` for checking the downloads.
+Download the archive for your platform from [Releases](https://github.com/owayo/ai-usage/releases/latest), extract it, and put `ai-usage` on your `PATH`. Each release also includes `SHA256SUMS-<version>.txt` for checking the downloads.
 
 | Platform | Archive |
 |---|---|
-| macOS (Intel) | `ai-usage-x86_64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `ai-usage-aarch64-apple-darwin.tar.gz` |
+| macOS (Apple Silicon) | `ai-usage-<version>-aarch64-apple-darwin.tar.gz` |
 
 On macOS, if you downloaded the archive with a browser, remove the quarantine attribute before running it: `xattr -d com.apple.quarantine ai-usage`.
 
@@ -271,6 +270,20 @@ Per-provider endpoints, cookie handling, and the retry policy: [docs/architectur
 
 **Antigravity** (Google's `agy` CLI / IDE) usage support follows the reverse-engineering in [CodexBar](https://github.com/steipete/CodexBar)'s Antigravity provider — see its [implementation notes](https://github.com/steipete/CodexBar/blob/main/docs/antigravity.md).
 
+## Embedding in an application
+
+`ai_usage::embedding::collect(CollectOptions)` returns the existing JSON report DTO and captured warnings. The caller supplies the Tokio runtime. It does not read host arguments, render CLI output, or install global handlers. Configuration, credential handling, the shared cache, and provider fetchers are shared with the CLI.
+
+```rust,no_run
+# async fn example() -> anyhow::Result<()> {
+let snapshot = ai_usage::embedding::collect(Default::default()).await?;
+let json = serde_json::to_string(&snapshot)?;
+# Ok(())
+# }
+```
+
+Call it on a background worker after an explicit user action: macOS may ask for Keychain access. Credentials are not written back; the existing usage cache is read and written. Set `default-features = false` in the Cargo dependency to disable `bundled-sqlite` when the host application already uses system SQLite. Default CLI builds continue to bundle SQLite. `run_cli` remains the CLI entry point and is not needed by embedding callers.
+
 ## Development
 
 <!-- standard:dev:start -->
@@ -309,25 +322,3 @@ The [maintenance review record](docs/maintenance.md) documents confirmed bugs, r
 <!-- standard:license:start -->
 [MIT](LICENSE)
 <!-- standard:license:end -->
-
-## Embedding in an application
-
-`ai_usage::embedding::collect(CollectOptions)` returns the existing JSON report DTO
-and captured warnings. The caller supplies the Tokio runtime. It does not read host
-arguments, render CLI output, or install global handlers. Configuration, credential
-handling, the shared cache, and provider fetchers are shared with the CLI.
-
-```rust,no_run
-# async fn example() -> anyhow::Result<()> {
-let snapshot = ai_usage::embedding::collect(Default::default()).await?;
-let json = serde_json::to_string(&snapshot)?;
-# Ok(())
-# }
-```
-
-Call it on a background worker after an explicit user action: macOS may ask for
-Keychain access. Credentials are not written back; the existing usage cache is read
-and written. Set `default-features = false` in the Cargo dependency to disable
-`bundled-sqlite` when the host application already uses system SQLite. Default CLI
-builds continue to bundle SQLite. `run_cli` remains the CLI entry point and is not
-needed by embedding callers.
