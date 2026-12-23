@@ -187,10 +187,8 @@ fn build_usage(user: &Value, billing: Option<&Value>) -> Usage {
     Usage {
         email,
         plan,
-        short: None,
         long,
-        manual_resets: None,
-        limit_observation: None,
+        ..Usage::default()
     }
 }
 

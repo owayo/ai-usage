@@ -160,6 +160,9 @@ pub struct Usage {
     pub short: Option<Window>,
     /// 右側の長期スロット。週次または月次。
     pub long: Option<Window>,
+    /// Claude がアカウント単位で報告する Fable の週間枠。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fable: Option<Window>,
     /// None は取得対象外。取得失敗は種類ごとの remaining = None で表す。
     pub manual_resets: Option<Vec<ManualReset>>,
     /// 直近の会話時に確認された制限。現在の使用率とは混同しない。

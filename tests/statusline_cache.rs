@@ -70,6 +70,27 @@ impl Drop for CacheDir {
 }
 
 #[test]
+fn cached_statusline_shows_fable_only_when_requested() {
+    let cache = CacheDir::new();
+    let baseline = cache.render(&["--only", "claude"]);
+    let path = cache.0.join("report.json");
+    let mut report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    report["accounts"][0]["fable"] = serde_json::json!({
+        "kind": "weekly",
+        "used_percent": 69.0,
+        "resets_at": null,
+        "resets_in_seconds": null
+    });
+    std::fs::write(path, report.to_string()).unwrap();
+
+    assert_eq!(cache.render(&["--only", "claude"]), baseline);
+    let with_fable = cache.render(&["--only", "claude", "--statusline-fable"]);
+    let fable = with_fable.strip_prefix(&baseline).unwrap();
+    assert!(fable.contains("Fable") && fable.contains("69%"), "{fable}");
+}
+
+#[test]
 fn cached_statusline_reports_unreadable_cache() {
     for directory in [false, true] {
         let cache = CacheDir::new();

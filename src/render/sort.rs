@@ -1,4 +1,4 @@
-//! `--sort` の行ソート。`AccountOut`(statusline/json)と `AccountReport`(table)の
+//! `--sort` の行ソート。`CliAccount`(statusline/json)と `AccountReport`(table)の
 //! 双方を `SortableRow` で抽象化し、比較ロジックを 1 箇所に集約する。
 
 use std::cmp::Ordering;
@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use super::parse_utc;
 use crate::SortKey;
 use crate::model::AccountReport;
-use crate::report::AccountOut;
+use crate::report::CliAccount;
 
 /// `--sort` の比較ロジックを 1 箇所に集約する。`SortKey::Provider` の場合は
 /// 「データ無し行を末尾に」というルールは適用せず、各レンダラーが自身の
@@ -33,19 +33,19 @@ fn cmp_optional_desc<T: PartialOrd>(a: Option<T>, b: Option<T>) -> Ordering {
     }
 }
 
-/// 1 行分のソートキーを抽出する小さなビュー。`AccountOut` / `AccountReport`
+/// 1 行分のソートキーを抽出する小さなビュー。`CliAccount` / `AccountReport`
 /// 双方に実装することで、ソートロジック本体を 1 つで共有できる。
 pub(super) trait SortableRow {
     fn profile(&self) -> &str;
     fn long_used_percent(&self) -> Option<f64>;
     /// 長期枠リセットまでの残秒数。`now` を渡すのは `AccountReport` 側で
-    /// `DateTime<Utc>` から計算するため。`AccountOut` 側はキャッシュ JSON に
+    /// `DateTime<Utc>` から計算するため。`CliAccount` 側はキャッシュ JSON に
     /// 入った `resets_in_seconds` をそのまま返すと「キャッシュ作成時点」の
     /// 残秒数になるため、`resets_at` を再パースして `now` 起点で計算し直す。
     fn long_resets_in_seconds(&self, now: DateTime<Utc>) -> Option<i64>;
 }
 
-impl SortableRow for AccountOut {
+impl SortableRow for CliAccount {
     fn profile(&self) -> &str {
         &self.profile
     }
@@ -112,20 +112,21 @@ pub(super) fn sorted_refs<T: SortableRow>(
 }
 
 /// statusline の default 順序: provider.rank() → profile 名。
-pub(super) fn statusline_default_cmp(a: &AccountOut, b: &AccountOut) -> Ordering {
+pub(super) fn statusline_default_cmp(a: &CliAccount, b: &CliAccount) -> Ordering {
     a.provider
         .rank()
         .cmp(&b.provider.rank())
         .then_with(|| a.profile.cmp(&b.profile))
 }
 
-// sorted_refs は AccountOut / AccountReport 双方の SortableRow 実装で
-// 共有しているため、テストは AccountOut ベースで挙動を確認しつつ、
+// sorted_refs は CliAccount / AccountReport 双方の SortableRow 実装で
+// 共有しているため、テストは CliAccount ベースで挙動を確認しつつ、
 // AccountReport 側のキー抽出が正しいことも 1 件だけクロスチェックする。
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{Provider, WindowKind};
+    use crate::report::AccountOut;
     use crate::report::WindowOut;
 
     fn fixed_utc(rfc3339: &str) -> DateTime<Utc> {
@@ -139,12 +140,12 @@ mod tests {
         provider: Provider,
         weekly_pct: Option<f64>,
         weekly_resets_at: Option<&str>,
-    ) -> AccountOut {
+    ) -> CliAccount {
         let resets_in = weekly_resets_at.and_then(parse_utc).map(|r| {
             let now = fixed_utc("2026-06-15T00:00:00Z");
             (r - now).num_seconds().max(0)
         });
-        AccountOut {
+        CliAccount::from(AccountOut {
             profile: profile.to_string(),
             provider,
             ok: true,
@@ -163,10 +164,10 @@ mod tests {
             error: None,
             manual_resets: None,
             limit_observation: None,
-        }
+        })
     }
 
-    fn profile_order<'a>(rows: &[&'a AccountOut]) -> Vec<&'a str> {
+    fn profile_order<'a>(rows: &[&'a CliAccount]) -> Vec<&'a str> {
         rows.iter().map(|x| x.profile.as_str()).collect()
     }
 

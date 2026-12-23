@@ -31,6 +31,7 @@
 | `--statusline --logos` | ブランドロゴ字形で表示 (BrandLogos フォントが必要) |
 | `--statusline --compact` | 狭いペイン向けにゲージ幅を半分にする |
 | `--statusline --reset-at` | 長期枠リセットの日時と曜日 (例: `(11/03 火 09:00)`) をローカル時間で末尾に併記 |
+| `--statusline --statusline-fable` | Claude Fable の週間枠がある場合に表示する。statusline では既定で非表示 |
 | `--statusline-hide <PROVIDERS>` | statusline でのみ非表示にする provider (comma 区切り)。`--json` / table には影響なし。例: `--statusline-hide antigravity,codex` |
 | `--sort provider` | テーブル・JSON・TUI は取得順。statusline はプロバイダ順 (Claude、Codex、…) で、同じプロバイダの中はプロファイル名順。`--tui` 以外で `--sort` を省いたときの既定 |
 | `--sort weekly-usage` | 長期枠の使用率が高い順 (リミットに近いアカウントを上に) |

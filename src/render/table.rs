@@ -57,7 +57,13 @@ fn build_table(reports: &[AccountReport], sort: SortKey, color: bool, now: DateT
     // 列の有無とセルに同じ値を使うため、手動リセットの表示は行ごとに 1 回だけ組み立てる。
     let resets: Vec<_> = ordered.iter().map(|r| manual_reset_text(r, now)).collect();
     let show_resets = resets.iter().any(Option::is_some);
+    let show_fable = ordered
+        .iter()
+        .any(|r| r.usage.as_ref().is_ok_and(|u| u.fable.is_some()));
     let mut header = vec!["Account", "Service", "Plan", "Short window", "Long window"];
+    if show_fable {
+        header.push("Fable (weekly)");
+    }
     // 数えるのは週間枠をリセットする手動リセットだけなので、列名でもそう示す。
     if show_resets {
         header.push("Weekly resets");
@@ -97,6 +103,9 @@ fn build_table(reports: &[AccountReport], sort: SortKey, color: bool, now: DateT
                     short_window_cell(u, now, short_bar_width, color),
                     window_cell(&u.long, now, long_bar_width, color),
                 ];
+                if show_fable {
+                    cells.push(window_cell(&u.fable, now, NORMAL_BAR_WIDTH, color));
+                }
                 if show_resets {
                     cells.push(Cell::new(reset_text.as_deref().unwrap_or("—")));
                 }
@@ -115,6 +124,9 @@ fn build_table(reports: &[AccountReport], sort: SortKey, color: bool, now: DateT
                     tint(Cell::new(format!("⚠ {msg}")), color, Color::DarkGrey),
                     Cell::new(""),
                 ];
+                if show_fable {
+                    cells.push(Cell::new("—"));
+                }
                 if show_resets {
                     cells.push(Cell::new("—"));
                 }
@@ -274,6 +286,33 @@ mod tests {
             table.enforce_styling();
             assert_eq!(table.to_string().contains('\x1b'), color);
         }
+    }
+
+    #[test]
+    fn fable_column_only_appears_when_an_account_reports_the_window() {
+        let now = fixed_utc("2026-06-15T00:00:00Z");
+        let mut row = AccountReport {
+            profile_name: "Home".into(),
+            profile_email: None,
+            label: None,
+            group_label: None,
+            provider: Provider::Claude,
+            usage: Ok(Usage::default()),
+        };
+        let render = |row: &AccountReport| {
+            let mut table = build_table(std::slice::from_ref(row), SortKey::Provider, false, now);
+            table.set_width(200);
+            table.to_string()
+        };
+        assert!(!render(&row).contains("Fable"));
+        row.usage.as_mut().unwrap().fable = Some(Window {
+            kind: crate::model::WindowKind::Weekly,
+            used_percent: Some(0.0),
+            resets_at: Some(fixed_utc("2026-06-17T00:00:00Z")),
+        });
+        let text = render(&row);
+        assert!(text.contains("Fable (weekly)"), "{text}");
+        assert!(text.contains("0%  · in 2d 0h"), "{text}");
     }
 
     #[test]

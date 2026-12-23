@@ -6,7 +6,9 @@ use unicode_width::UnicodeWidthStr;
 
 use super::manual_resets::format_resets_compact;
 use super::palette::{self, ACTIVE, Fg, LABEL, Level, MUTED, Paint};
-use super::reset::{FIVE_H_TH, format_reset_at, legacy_long_window_thresholds, window_thresholds};
+use super::reset::{
+    FIVE_H_TH, WEEK_TH, format_reset_at, legacy_long_window_thresholds, window_thresholds,
+};
 use super::sort::{sorted_refs, statusline_default_cmp};
 use super::{
     ActiveTarget, display_name, legacy_long_window_label, limit_observation_age, parse_utc,
@@ -14,7 +16,7 @@ use super::{
 };
 use crate::SortKey;
 use crate::model::Provider;
-use crate::report::{AccountOut, Report, WindowOut};
+use crate::report::{CliAccount, CliReport, WindowOut};
 
 // BrandLogos font の PUA-B glyph。`--logos` で使う。
 const CLAUDE_LOGO: &str = "\u{100002}"; // Claude の太陽マーク。
@@ -36,6 +38,7 @@ pub struct StatuslineOpts {
     pub debug: bool,
     pub compact: bool,
     pub reset_at: bool,
+    pub show_fable: bool,
     /// statusline で非表示にする provider。fetch と `--json` / table には無関係。
     pub hide: Vec<Provider>,
 }
@@ -44,7 +47,7 @@ pub struct StatuslineOpts {
 /// 各行は周期付きの短期 / 長期 gauge、percentage、reset countdown を持つ。
 /// `active_email`(この session の account)に一致する行は赤 bold で表示する。
 pub fn statusline(
-    report: &Report,
+    report: &CliReport,
     active: Option<&ActiveTarget>,
     sort: SortKey,
     opts: &StatuslineOpts,
@@ -70,7 +73,7 @@ pub fn statusline(
 }
 
 pub(super) fn render_row(
-    a: &AccountOut,
+    a: &CliAccount,
     row_email: Option<&str>,
     active: bool,
     opts: &StatuslineOpts,
@@ -86,7 +89,7 @@ pub(super) fn render_row(
     rendered += &render_windows(a, opts, now, refusal.as_deref());
     // 枠のある行では、窓の欄の後ろに記録を足す (枠の無い行は窓の欄の中に書いてある)。
     if let Some(refusal) = refusal.as_deref()
-        && !has_no_window(a)
+        && !has_no_window(a, opts)
     {
         rendered += &paint(opts.color, palette::REFUSAL, &format!("  {refusal}"));
     }
@@ -107,12 +110,20 @@ pub(super) fn render_row(
             rendered += &paint(opts.color, LABEL, ")");
         }
     }
+    if opts.show_fable
+        && a.ok
+        && let Some(window) = a.fable.as_ref()
+        && (a.short.is_some() || a.long.is_some())
+    {
+        rendered += "   ";
+        rendered += &window_seg(opts, "Fable", Some(window), now, WEEK_TH, opts.reset_at, 8);
+    }
     rendered
 }
 
 /// provider marker と表示名を、quota 部分に依存せず組み立てる。
 fn render_identity(
-    account: &AccountOut,
+    account: &CliAccount,
     row_email: Option<&str>,
     active: bool,
     opts: &StatuslineOpts,
@@ -190,15 +201,18 @@ pub(super) fn pad_display(s: &str, field_width: usize) -> String {
     out
 }
 
-/// 取得には成功したが枠が 1 つも無い行 (使用率を返さない Grok Free など)。
-fn has_no_window(account: &AccountOut) -> bool {
-    account.ok && account.short.is_none() && account.long.is_none()
+/// 取得には成功したが、表示する枠が 1 つも無い行。
+fn has_no_window(account: &CliAccount, opts: &StatuslineOpts) -> bool {
+    account.ok
+        && account.short.is_none()
+        && account.long.is_none()
+        && (!opts.show_fable || account.fable.is_none())
 }
 
 /// quota の空表示・単一枠・二枠表示を選び、statusline 後半を組み立てる。
 /// `refusal` は Grok の拒否の記録で、枠の無い行だけがここに書く。
 fn render_windows(
-    account: &AccountOut,
+    account: &CliAccount,
     opts: &StatuslineOpts,
     now: DateTime<Utc>,
     refusal: Option<&str>,
@@ -233,7 +247,7 @@ fn render_windows(
     // 拒否の記録はすぐ後ろに続け、右端まで離さない。`--reset-at` の日時の欄も含めた幅まで空けて、
     // 後ろに続く `↻` の列を行間で揃える。
     // 1 スロット = ラベル 3 + gauge + 1 + 使用率 4 + 2 + 残り時間 6、区切りは 3 桁。
-    if has_no_window(account) {
+    if has_no_window(account, opts) {
         let width = 2 * gauge_width + 35 + if opts.reset_at { RESET_AT_WIDTH } else { 0 };
         let Some(refusal) = refusal else {
             return paint(opts.color, MUTED, &unknown_usage(width));
@@ -245,21 +259,23 @@ fn render_windows(
         rendered += &" ".repeat(width.saturating_sub(used));
         return rendered;
     }
-    // quota が短期 / 長期どちらか 1 枠だけなら、空スロットを巻き取って横長表示する。
+    // 通常の枠が 1 つだけ、または Fable 枠だけなら、2 スロットぶんを横長に使う。
     // PixelLab / local Antigravity は長期のみ、OAuth Antigravity は日次の短期のみ。
     // 横幅 = 2 スロット + 区切り 3 文字 と等しくなるよう wide_gauge = 2*gauge + 19。
-    let single_window = match (account.short.as_ref(), account.long.as_ref()) {
-        (Some(w), None) => Some((w, short_label, FIVE_H_TH, false)),
-        (None, Some(w)) => Some((
+    let single_window = match (&account.short, &account.long, &account.fable) {
+        (Some(w), None, _) => Some((w, short_label, FIVE_H_TH, false)),
+        (None, Some(w), _) => Some((
             w,
             long_label,
             legacy_long_window_thresholds(account.provider),
             opts.reset_at,
         )),
+        (None, None, Some(w)) if opts.show_fable => Some((w, "Fable", WEEK_TH, opts.reset_at)),
         _ => None,
     };
     if let Some((window, label, legacy_thresholds, show_reset_at)) = single_window {
-        let wide_gauge = 2 * gauge_width + 19;
+        // Fable のラベルが長い分はバーの幅から引き、手動リセット欄の位置を揃える。
+        let wide_gauge = 2 * gauge_width + 19 + 2 - label.width();
         rendered += &window_seg(
             opts,
             label,
@@ -433,6 +449,7 @@ mod tests {
     use super::super::reset::{MONTHLY_TH, WEEK_TH};
     use super::*;
     use crate::model::{ResetKind, WindowKind};
+    use crate::report::AccountOut;
     use crate::report::{LimitObservationOut, ManualResetOut};
 
     fn fixed_utc(rfc3339: &str) -> DateTime<Utc> {
@@ -450,12 +467,13 @@ mod tests {
             debug: false,
             compact: false,
             reset_at: false,
+            show_fable: false,
             hide: Vec::new(),
         }
     }
 
-    fn manual_reset_account(expires_at: Option<DateTime<Utc>>) -> AccountOut {
-        AccountOut {
+    fn manual_reset_account(expires_at: Option<DateTime<Utc>>) -> CliAccount {
+        CliAccount::from(AccountOut {
             profile: "Work".into(),
             provider: Provider::Codex,
             ok: true,
@@ -474,7 +492,32 @@ mod tests {
             }]),
             limit_observation: None,
             error: None,
-        }
+        })
+    }
+
+    #[test]
+    fn fable_only_usage_keeps_the_manual_reset_column_aligned() {
+        let now = fixed_utc("2026-06-15T00:00:00Z");
+        let mut account = manual_reset_account(None);
+        account.provider = Provider::Claude;
+        let mut opts = StatuslineOpts {
+            reset_at: true,
+            ..plain_opts()
+        };
+        let before = render_row(&account, None, false, &opts, now);
+        account.fable = Some(WindowOut {
+            kind: Some(WindowKind::Weekly),
+            used_percent: Some(0.0),
+            resets_at: None,
+            resets_in_seconds: None,
+        });
+        assert_eq!(render_row(&account, None, false, &opts, now), before);
+        opts.show_fable = true;
+        let after = render_row(&account, None, false, &opts, now);
+        let reset_column = |line: &str| line.split_once('↻').unwrap().0.width();
+        assert_eq!(reset_column(&before), reset_column(&after));
+        assert_eq!(after.matches("Fable").count(), 1);
+        assert!(after.contains("0%"));
     }
 
     #[test]
@@ -812,7 +855,7 @@ mod tests {
     #[test]
     fn single_daily_window_uses_typed_label_and_merged_width() {
         let now = fixed_utc("2026-06-15T00:00:00Z");
-        let account = AccountOut {
+        let account = CliAccount::from(AccountOut {
             profile: "Antigravity".to_string(),
             provider: Provider::Antigravity,
             ok: true,
@@ -831,7 +874,7 @@ mod tests {
             manual_resets: None,
             limit_observation: None,
             error: None,
-        };
+        });
         let mut opts = plain_opts();
         opts.reset_at = true;
         let line = render_row(&account, None, false, &opts, now);
@@ -851,7 +894,7 @@ mod tests {
         assert_eq!(legacy_long_window_thresholds(Provider::Grok), MONTHLY_TH);
         assert_eq!(legacy_long_window_thresholds(Provider::Claude), WEEK_TH);
         let now = fixed_utc("2026-06-15T00:00:00Z");
-        let account = AccountOut {
+        let account = CliAccount::from(AccountOut {
             profile: "PixelLab".to_string(),
             provider: Provider::PixelLab,
             ok: true,
@@ -870,7 +913,7 @@ mod tests {
             error: None,
             manual_resets: None,
             limit_observation: None,
-        };
+        });
         let mut opts = plain_opts();
         opts.color = true;
 
@@ -892,7 +935,7 @@ mod tests {
         let now = fixed_utc("2026-06-15T00:00:00Z");
         let weekly_reset = fixed_utc("2026-06-17T05:00:00Z");
         let reset_expiry = fixed_utc("2026-06-16T03:00:00Z");
-        let account = AccountOut {
+        let account = CliAccount::from(AccountOut {
             profile: "Home".into(),
             provider: Provider::Claude,
             ok: true,
@@ -935,7 +978,7 @@ mod tests {
                 limit_tokens: 100,
             }),
             error: None,
-        };
+        });
         let mut opts = plain_opts();
         opts.color = true;
         opts.reset_at = true;
@@ -1047,7 +1090,7 @@ mod tests {
             )
         );
 
-        let unknown = AccountOut {
+        let unknown = CliAccount::from(AccountOut {
             profile: "Grok".into(),
             provider: Provider::Grok,
             ok: true,
@@ -1066,7 +1109,7 @@ mod tests {
             manual_resets: None,
             limit_observation: None,
             error: None,
-        };
+        });
         // 長期枠だけの行は 2 枠ぶんの幅 (2 * 8 + 19 = 35) の gauge にまとめる。使用率が不明なら
         // gauge・区切り・使用率の 40 桁を、1 区間の MUTED の `usage unknown` で埋める。
         assert_eq!(

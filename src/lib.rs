@@ -154,6 +154,10 @@ struct Cli {
     #[arg(long)]
     reset_at: bool,
 
+    /// statusline に Claude Fable の週間使用率とリセットまでの時間を追加する。
+    #[arg(long)]
+    statusline_fable: bool,
+
     /// 行の並び順。省略時は `--tui` が `weekly-reset`、それ以外は `provider`。
     /// `provider` はプロバイダ順 (table / JSON / TUI は取得順、statusline は Claude → Codex → …)。
     /// `weekly-usage` は長期枠の使用率が高い順、`weekly-reset` は長期枠のリセット
@@ -1053,6 +1057,7 @@ fn statusline_opts(cli: &Cli, cfg: &config::Config) -> render::StatuslineOpts {
         debug: cli.debug,
         compact: cli.compact,
         reset_at: cli.reset_at,
+        show_fable: cli.statusline_fable,
         hide: resolve_statusline_hide(cli, cfg),
     }
 }
@@ -1134,7 +1139,7 @@ fn filter_targets(targets: Vec<Target>, excluded: &[model::Provider]) -> Vec<Tar
 }
 
 /// 古い JSON キャッシュにも同じ除外を適用する。`--only` を先に解決する。
-fn filter_cached_report(report: &mut report::Report, cli: &Cli, excluded: &[model::Provider]) {
+fn filter_cached_report(report: &mut report::CliReport, cli: &Cli, excluded: &[model::Provider]) {
     if let Some(only) = cli.only {
         report
             .accounts
@@ -1185,7 +1190,7 @@ fn render_cached_statusline(
 ) -> Result<()> {
     let data = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read statusline cache {}", path.display()))?;
-    let mut report: report::Report = serde_json::from_str(&data)
+    let mut report: report::CliReport = serde_json::from_str(&data)
         .with_context(|| format!("failed to parse statusline cache {}", path.display()))?;
     filter_cached_report(&mut report, cli, excluded);
     render::statusline(&report, active, cli.sort_key(), &statusline_opts(cli, cfg))?;
@@ -1201,13 +1206,13 @@ fn render_reports(
 ) -> std::io::Result<()> {
     if cli.statusline {
         render::statusline(
-            &report::Report::build(reports),
+            &report::CliReport::from_reports(reports),
             active,
             cli.sort_key(),
             &statusline_opts(cli, cfg),
         )
     } else if cli.json {
-        render::json(&report::Report::build(reports), cli.sort_key())
+        render::json(&report::CliReport::from_reports(reports), cli.sort_key())
     } else {
         render::table(reports, cli.sort_key(), color_enabled(cli.no_color))
     }
@@ -1270,9 +1275,9 @@ async fn run(cli: Cli) -> Result<()> {
 
     if uses_cached_tui(&cli) {
         let path = cli.input.as_ref().expect("checked input");
-        let read = || -> Result<report::Report> {
+        let read = || -> Result<report::CliReport> {
             let data = std::fs::read_to_string(path)?;
-            let mut report: report::Report = serde_json::from_str(&data)?;
+            let mut report: report::CliReport = serde_json::from_str(&data)?;
             filter_cached_report(&mut report, &cli, &excluded);
             Ok(report)
         };
@@ -1301,7 +1306,7 @@ async fn run(cli: Cli) -> Result<()> {
     {
         if cli.tui {
             return render::tui(
-                Some(report::Report::build(&[])),
+                Some(report::CliReport::from_reports(&[])),
                 None,
                 cli.sort_key(),
                 color_enabled(cli.no_color),
@@ -1373,7 +1378,7 @@ async fn run(cli: Cli) -> Result<()> {
                     &cache,
                 )
                 .await?;
-                Ok(report::Report::build(&reports))
+                Ok(report::CliReport::from_reports(&reports))
             })
         });
         return render::tui(
@@ -2251,7 +2256,7 @@ mod tests {
                 group_label: None,
                 usage: Ok(Default::default()),
             });
-        let mut cached = report::Report::build(&reports);
+        let mut cached = report::CliReport::from_reports(&reports);
         filter_cached_report(&mut cached, &cli, &excluded);
         assert_eq!(cached.accounts.len(), 1);
         assert_eq!(cached.accounts[0].provider, Provider::Claude);
@@ -2259,7 +2264,7 @@ mod tests {
         let explicit = Cli::parse_from(["ai-usage", "--only", "grok"]);
         let excluded = excluded_providers(&explicit, &cfg);
         assert_eq!(excluded, [Provider::Codex]);
-        let mut cached = report::Report::build(&reports);
+        let mut cached = report::CliReport::from_reports(&reports);
         filter_cached_report(&mut cached, &explicit, &excluded);
         assert_eq!(cached.accounts.len(), 1);
         assert_eq!(cached.accounts[0].provider, Provider::Grok);

@@ -165,10 +165,7 @@ fn parse_summary(v: &Value, email: Option<String>, plan: Option<String>) -> Resu
         let mut usage = Usage {
             email: email.clone(),
             plan: plan.clone(),
-            short: None,
-            long: None,
-            manual_resets: None,
-            limit_observation: None,
+            ..Usage::default()
         };
         for b in g
             .get("buckets")
@@ -535,15 +532,11 @@ fn parse_buckets(v: &Value) -> Result<Vec<UsageRow>> {
     let b = worst.context("retrieveUserQuota returned no usable buckets")?;
     // REQUESTS bucket は 1 日以内に reset されるため短期 window として出す。
     let usage = Usage {
-        email: None,
-        plan: None,
         short: Some(
             bucket_to_window(b, WindowKind::Daily)
                 .context("representative quota bucket has no remainingFraction")?,
         ),
-        long: None,
-        manual_resets: None,
-        limit_observation: None,
+        ..Usage::default()
     };
     Ok(vec![UsageRow {
         group_label: Some("Gemini".to_string()),

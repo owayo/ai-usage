@@ -31,6 +31,7 @@ Every command and option of `ai-usage`. The everyday examples are in the [README
 | `--statusline --logos` | With brand-logo glyphs (requires the BrandLogos font) |
 | `--statusline --compact` | Half-width gauge for narrow panes |
 | `--statusline --reset-at` | Append the long-window reset date, Japanese weekday, and local time, e.g. `(11/03 火 09:00)` |
+| `--statusline --statusline-fable` | Include the Claude Fable weekly window when available. This window is hidden in the statusline by default |
 | `--statusline-hide <PROVIDERS>` | Comma-separated providers to skip in statusline only (`--json` / table unaffected). E.g. `--statusline-hide antigravity,codex` |
 | `--sort provider` | Keep the fetch order in the table, JSON, and TUI; in the statusline, order rows by provider (Claude, Codex, …), then by profile name. Default when `--sort` is omitted, except with `--tui` |
 | `--sort weekly-usage` | Rank rows by long-window utilization (closest to the cap first) |

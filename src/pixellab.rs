@@ -356,10 +356,8 @@ fn build_usage(access: &str, account: &Value, subscription: Option<&Value>) -> R
     Ok(Usage {
         email: jwt_email(access),
         plan,
-        short: None,
         long,
-        manual_resets: None,
-        limit_observation: None,
+        ..Usage::default()
     })
 }
 

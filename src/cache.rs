@@ -50,10 +50,17 @@ pub fn key(provider: Provider, source: &Path) -> String {
     hash.update(provider.label().as_bytes());
     hash.update([0]);
     hash.update(source.as_os_str().as_encoded_bytes());
-    hash.finalize()
+    let source_key: String = hash
+        .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect()
+        .collect();
+    if provider == Provider::Claude {
+        // Fable 枠の取得に対応した結果だけを再利用する。旧バイナリの書き込み先も分ける。
+        format!("claude-v2-{source_key}")
+    } else {
+        source_key
+    }
 }
 
 pub fn file_fingerprint(path: &Path) -> String {
@@ -92,11 +99,15 @@ impl Entry {
         let now_utc = chrono::DateTime::<chrono::Utc>::from(now);
         let reset_passed = self.result.as_ref().is_ok_and(|rows| {
             rows.iter().any(|row| {
-                [row.usage.short.as_ref(), row.usage.long.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|window| window.resets_at)
-                    .any(|reset| updated < reset && reset <= now_utc)
+                [
+                    row.usage.short.as_ref(),
+                    row.usage.long.as_ref(),
+                    row.usage.fable.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(|window| window.resets_at)
+                .any(|reset| updated < reset && reset <= now_utc)
             })
         });
         self.version == 1
@@ -333,6 +344,10 @@ mod tests {
             used_percent: Some(100.0),
             resets_at: Some((now - Duration::from_secs(1)).into()),
         });
+        assert!(!data.usable(&cache, now));
+
+        let usage = &mut data.result.as_mut().unwrap()[0].usage;
+        usage.fable = usage.long.take();
         assert!(!data.usable(&cache, now));
     }
 
@@ -621,5 +636,41 @@ mod tests {
         let old = file_fingerprint(&source);
         fs::write(&source, "changed credentials").unwrap();
         assert_ne!(old, file_fingerprint(&source));
+    }
+
+    #[tokio::test]
+    async fn claude_cache_refreshes_rows_saved_before_fable_support() {
+        let dir = TestDir::new();
+        let cache = dir.cache(false);
+        let source = dir.0.canonicalize().unwrap();
+        let mut legacy = Sha1::new();
+        legacy.update(b"Claude\0");
+        legacy.update(source.as_os_str().as_encoded_bytes());
+        let legacy_key: String = legacy
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        fs::create_dir_all(&cache.root).unwrap();
+        cache
+            .write(&legacy_key, &entry(SystemTime::now(), false))
+            .unwrap();
+        assert!(cache.read(&legacy_key, "auth").is_some());
+
+        let key = key(Provider::Claude, &source);
+        let updated = cache
+            .fetch(&key, "auth", async {
+                let mut fetched = rows();
+                fetched[0].usage.fable = Some(Window {
+                    kind: WindowKind::Weekly,
+                    used_percent: Some(0.0),
+                    resets_at: None,
+                });
+                Ok(fetched)
+            })
+            .await
+            .unwrap();
+        assert!(updated[0].usage.fable.is_some());
+        assert!(cache.read(&key, "auth").is_some());
     }
 }

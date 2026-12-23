@@ -9,7 +9,7 @@ use ratatui::text::Line;
 
 use super::statusline::{StatuslineOpts, render_row};
 use super::tui::account_lines;
-use crate::report::AccountOut;
+use crate::report::CliAccount;
 
 /// 色の付いた区間。`sgr` は SGR のパラメータ (`38;5;245`)、色の無い区間は None。
 struct Segment {
@@ -87,7 +87,7 @@ fn utc(rfc3339: &str) -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
-fn account(value: serde_json::Value) -> AccountOut {
+fn account(value: serde_json::Value) -> CliAccount {
     let mut base = serde_json::json!({
         "profile":"Home", "provider":"claude", "ok":true, "plan":null,
         "email":null, "profile_email":null, "label":null, "group_label":null,
@@ -100,18 +100,19 @@ fn account(value: serde_json::Value) -> AccountOut {
 }
 
 /// 同じアカウントを statusline (`--reset-at` 付き) と TUI で描く。
-fn render_both(account: &AccountOut, now: DateTime<Utc>) -> (Vec<Segment>, Vec<Segment>) {
+fn render_both(account: &CliAccount, now: DateTime<Utc>) -> (Vec<Segment>, Vec<Segment>) {
     let opts = StatuslineOpts {
         color: true,
         logos: false,
         debug: false,
         compact: false,
         reset_at: true,
+        show_fable: true,
         hide: Vec::new(),
     };
     (
         statusline_segments(&render_row(account, None, false, &opts, now)),
-        tui_segments(&account_lines(account, true, 100, now)),
+        tui_segments(&account_lines(account, true, 100, 5, now)),
     )
 }
 
@@ -126,6 +127,7 @@ fn shared_text_has_the_same_color_in_the_statusline_and_the_tui() {
             .to_string()
     };
     let weekly_reset = chrono::Duration::days(2) + chrono::Duration::hours(5);
+    let fable_reset = chrono::Duration::days(3) + chrono::Duration::hours(7);
     let manual_expiry = chrono::Duration::days(1) + chrono::Duration::hours(3);
     let claude = account(serde_json::json!({
         "label": "home",
@@ -133,6 +135,8 @@ fn shared_text_has_the_same_color_in_the_statusline_and_the_tui() {
                       "resets_at":at(chrono::Duration::minutes(40)),"resets_in_seconds":null},
         "weekly": {"kind":"weekly","used_percent":85.0,
                    "resets_at":at(weekly_reset),"resets_in_seconds":null},
+        "fable": {"kind":"weekly","used_percent":73.0,
+                  "resets_at":at(fable_reset),"resets_in_seconds":null},
         "manual_resets": [
             {"kind":"full","remaining":1,"expires_at":at(manual_expiry)},
             {"kind":"five_hour","remaining":0,"expires_at":null}
@@ -142,6 +146,8 @@ fn shared_text_has_the_same_color_in_the_statusline_and_the_tui() {
     let weekly_date = local(weekly_reset);
     // 日付と時刻に加え、両方に共通する手動リセットの印も比べる。
     let (weekly_day, weekly_time) = weekly_date.split_once(' ').unwrap();
+    let fable_date =
+        super::reset::format_reset_at((now + fable_reset).with_timezone(&Local), false);
     let manual_date = local(manual_expiry);
     let tui_manual_date =
         super::reset::format_reset_at((now + manual_expiry).with_timezone(&Local), false);
@@ -150,15 +156,20 @@ fn shared_text_has_the_same_color_in_the_statusline_and_the_tui() {
         ("home", 0),
         ("5h", 0),
         ("1w", 0),
-        // 5h と 1w のバーの点灯部・消灯部。
+        ("Fable", 0),
+        // 5h、1w、Fable のバーの点灯部・消灯部。
         ("█", 0),
         ("░", 0),
         ("█", 1),
         ("░", 1),
+        ("█", 2),
+        ("░", 2),
         (" 62%", 0),
         (" 85%", 0),
+        (" 73%", 0),
         (weekly_day, 0),
         (weekly_time, 0),
+        (&fable_date, 0),
     ] {
         assert_eq!(
             color_of(&statusline, text, nth),
@@ -184,6 +195,10 @@ fn shared_text_has_the_same_color_in_the_statusline_and_the_tui() {
     assert_eq!(
         color_of(&statusline, "2d05h", 0),
         color_of(&tui, "2d 5h", 0)
+    );
+    assert_eq!(
+        color_of(&statusline, "3d07h", 0),
+        color_of(&tui, "3d 7h", 0)
     );
 
     // 比べた色が、どちらも色なしで一致しているだけではないことを確かめる。

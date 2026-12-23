@@ -19,18 +19,21 @@ use unicode_width::UnicodeWidthStr;
 
 use super::manual_resets::{TuiResetLine, format_resets_tui};
 use super::palette::{self, Fg, Level, Paint};
-use super::reset::{FIVE_H_TH, format_reset_at, legacy_long_window_thresholds, window_thresholds};
+use super::reset::{
+    FIVE_H_TH, WEEK_TH, format_reset_at, legacy_long_window_thresholds, window_thresholds,
+};
 use super::sort::sorted_refs;
 use super::{display_name, limit_observation_age, parse_utc};
 use crate::SortKey;
 use crate::diagnostics::Diagnostics;
 use crate::disk::{Monitor as DiskMonitor, Target as DiskTarget};
 use crate::model::{Provider, WindowKind};
-use crate::report::{AccountOut, Report, WindowOut};
+use crate::report::{CliAccount, CliReport, WindowOut};
 
-type FetchFuture<'a> = Pin<Box<dyn Future<Output = Result<Report>> + 'a>>;
+type FetchFuture<'a> = Pin<Box<dyn Future<Output = Result<CliReport>> + 'a>>;
 pub type Fetch<'a> = Box<dyn Fn() -> FetchFuture<'a> + 'a>;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const FABLE_LABEL: &str = "Fable";
 
 struct RestoreTerminal(Diagnostics);
 
@@ -45,7 +48,7 @@ impl Drop for RestoreTerminal {
 
 struct App {
     warnings: Vec<String>,
-    report: Option<Report>,
+    report: Option<CliReport>,
     error: Option<String>,
     loading: bool,
     scroll: usize,
@@ -57,7 +60,7 @@ struct App {
 
 impl App {
     /// 描画する順の行。TUI の既定の `weekly-reset` は残り時間で並べるので、色と同じ時刻を渡す。
-    fn rows(&self, now: DateTime<Utc>) -> Vec<&AccountOut> {
+    fn rows(&self, now: DateTime<Utc>) -> Vec<&CliAccount> {
         self.report
             .as_ref()
             .map(|report| sorted_refs(&report.accounts, self.sort, now, None))
@@ -79,7 +82,7 @@ impl App {
     /// 取得結果を差し替える。期限順では、長期枠がリセットされた行などが更新で後ろへ動く。
     /// 途中までスクロールしているときは、一覧の先頭に出していたアカウントを新しい並びでも
     /// 先頭に保つ。先頭 (位置0) にいるときは、期限が最も近い行を見せるため先頭のままにする。
-    fn replace_report(&mut self, report: Report, now: DateTime<Utc>) {
+    fn replace_report(&mut self, report: CliReport, now: DateTime<Utc>) {
         let anchor = if self.scroll == 0 {
             None
         } else {
@@ -111,7 +114,7 @@ type AccountKey = (
     Option<String>,
 );
 
-fn account_key(account: &AccountOut) -> AccountKey {
+fn account_key(account: &CliAccount) -> AccountKey {
     (
         account.provider,
         account.profile.clone(),
@@ -126,7 +129,7 @@ fn account_key(account: &AccountOut) -> AccountKey {
 /// `disk` が空でなければ、最下部にそのボリュームの容量を表示する。利用枠を保存済みの
 /// JSON から読む場合も、ディスクの値はこの Mac から読む。
 pub async fn run(
-    initial: Option<Report>,
+    initial: Option<CliReport>,
     fetch: Option<Fetch<'_>>,
     sort: SortKey,
     color: bool,
@@ -283,13 +286,18 @@ fn draw(frame: &mut Frame, app: &App) {
     // 期限の境界で並び順と行ごとの判定がずれないよう、現在時刻は 1 回の描画で 1 度だけ取る。
     let now = Utc::now();
     let rows = app.rows(now);
+    let period_width = if rows.iter().any(|row| row.ok && row.fable.is_some()) {
+        FABLE_LABEL.len()
+    } else {
+        2
+    };
     // 更新で行数が減った場合も、リストと位置表示には同じ有効な位置を使う。
     let scroll = app.scroll.min(rows.len().saturating_sub(1));
     // List は表示領域より高い項目を丸ごと省くため、行へ展開して見える部分を描く。
     let lines: Vec<_> = rows
         .iter()
         .skip(scroll)
-        .flat_map(|account| account_lines(account, app.color, chunks[1].width, now))
+        .flat_map(|account| account_lines(account, app.color, chunks[1].width, period_width, now))
         .collect();
     frame.render_widget(
         // 既定の並び順はモードで違う (TUI だけ weekly-reset) ため、今の順を `--sort` の値で示す。
@@ -353,9 +361,10 @@ fn inner(area: Rect) -> Rect {
 /// 1 アカウントの行。statusline と共通の要素は palette の同じ色で塗り、太字や色は
 /// Span ごとに付ける (親の Line に置くと、色を付けない Span にも引き継がれる)。
 pub(super) fn account_lines(
-    account: &AccountOut,
+    account: &CliAccount,
     color: bool,
     area_width: u16,
+    period_width: usize,
     now: DateTime<Utc>,
 ) -> Vec<Line<'static>> {
     let label = style(color, palette::LABEL);
@@ -408,12 +417,25 @@ pub(super) fn account_lines(
                     short,
                     color,
                     area_width,
+                    period_width,
                     now,
                 )));
             }
         }
+        if let Some(window) = account.fable.as_ref() {
+            lines.push(Line::from(labelled_window_spans(
+                window,
+                FABLE_LABEL,
+                WEEK_TH,
+                color,
+                area_width,
+                period_width,
+                now,
+            )));
+        }
         if account.short.is_none()
             && account.long.is_none()
+            && account.fable.is_none()
             && !account
                 .limit_observation
                 .as_ref()
@@ -489,6 +511,32 @@ fn window_spans(
     short: bool,
     color: bool,
     area_width: u16,
+    period_width: usize,
+    now: DateTime<Utc>,
+) -> Vec<Span<'static>> {
+    let legacy = if short {
+        FIVE_H_TH
+    } else {
+        legacy_long_window_thresholds(provider)
+    };
+    labelled_window_spans(
+        window,
+        kind_label(window, provider, short),
+        window_thresholds(Some(window), legacy),
+        color,
+        area_width,
+        period_width,
+        now,
+    )
+}
+
+fn labelled_window_spans(
+    window: &WindowOut,
+    name: &str,
+    thresholds: [i64; 3],
+    color: bool,
+    area_width: u16,
+    period_width: usize,
     now: DateTime<Utc>,
 ) -> Vec<Span<'static>> {
     let width = if area_width < 64 {
@@ -506,17 +554,9 @@ fn window_spans(
     let muted = style(color, palette::MUTED);
     let label = style(color, palette::LABEL);
     let reset = window.resets_at.as_deref().and_then(parse_utc);
-    let legacy = if short {
-        FIVE_H_TH
-    } else {
-        legacy_long_window_thresholds(provider)
-    };
     let reset_style = style(
         color,
-        palette::reset_countdown(
-            reset.map(|time| (time - now).num_seconds()),
-            window_thresholds(Some(window), legacy),
-        ),
+        palette::reset_countdown(reset.map(|time| (time - now).num_seconds()), thresholds),
     );
     let reset_at = reset
         .map(|time| {
@@ -525,7 +565,7 @@ fn window_spans(
             format!(" ({})", format_reset_at(local, show_year))
         })
         .unwrap_or_default();
-    let period_text = format!("  {:<2}", kind_label(window, provider, short));
+    let period_text = format!("  {name:<period_width$}");
     // 使用率の欄は `100%` も ` 42%` も 4 桁。不明な行も同じ幅で計算し、reset の位置を揃える。
     const PERCENT_WIDTH: usize = 4;
     let countdown = reset_text(window, now);
@@ -616,7 +656,7 @@ mod tests {
 
     #[test]
     fn scroll_stays_in_range() {
-        let report: Report = serde_json::from_value(serde_json::json!({
+        let report: CliReport = serde_json::from_value(serde_json::json!({
             "generated_at": "2026-10-10T00:00:00Z",
             "accounts": [
                 {"profile":"Home", "provider":"claude", "ok":true, "plan":null,
@@ -646,7 +686,7 @@ mod tests {
 
     #[test]
     fn refreshed_shorter_reports_keep_the_displayed_scroll_in_range() {
-        let report: Report = serde_json::from_value(serde_json::json!({
+        let report: CliReport = serde_json::from_value(serde_json::json!({
             "generated_at": "2026-10-10T00:00:00Z",
             "accounts": [
                 {"profile":"Home", "provider":"claude", "ok":true, "plan":null,
@@ -692,8 +732,8 @@ mod tests {
     }
 
     /// 長期枠の期限だけを持つアカウントの一覧。`(profile, resets_at)` を取得順に並べる。
-    fn reset_report(accounts: &[(&str, &str)]) -> Report {
-        Report {
+    fn reset_report(accounts: &[(&str, &str)]) -> CliReport {
+        CliReport {
             generated_at: "2026-10-10T00:00:00Z".into(),
             accounts: accounts
                 .iter()
@@ -708,7 +748,7 @@ mod tests {
         }
     }
 
-    fn sorted_app(sort: SortKey, report: Report) -> App {
+    fn sorted_app(sort: SortKey, report: CliReport) -> App {
         App {
             warnings: Vec::new(),
             report: Some(report),
@@ -735,7 +775,7 @@ mod tests {
             serde_json::json!({"kind":kind,"used_percent":10.0,
                                "resets_at":resets_at,"resets_in_seconds":null})
         };
-        let report = Report {
+        let report = CliReport {
             generated_at: "2026-10-10T00:00:00Z".into(),
             accounts: vec![
                 account(serde_json::json!({"profile":"Echo", "ok":false, "error":"fetch failed"})),
@@ -856,7 +896,7 @@ mod tests {
             serde_json::json!({"kind":"weekly","used_percent":50.0,
                                "resets_at":resets_at,"resets_in_seconds":null})
         };
-        let report = |first_work_reset: &str| Report {
+        let report = |first_work_reset: &str| CliReport {
             generated_at: "2026-10-10T00:00:00Z".into(),
             accounts: vec![
                 account(serde_json::json!({"profile":"Home",
@@ -931,6 +971,7 @@ mod tests {
             false,
             false,
             80,
+            2,
             Utc::now(),
         ));
         assert!(
@@ -976,7 +1017,7 @@ mod tests {
                 };
                 // 明示 kind は、プロバイダーや格納先の旧周期より優先する。
                 for short in [true, false] {
-                    let spans = window_spans(&window, Provider::Grok, short, true, 80, now);
+                    let spans = window_spans(&window, Provider::Grok, short, true, 80, 2, now);
                     assert_eq!(
                         countdown(&spans).style.fg,
                         Some(Color::Indexed(index)),
@@ -1012,7 +1053,8 @@ mod tests {
                 resets_in_seconds: None,
             };
             for area_width in [48, 80] {
-                let spans = window_spans(&window, Provider::Claude, false, true, area_width, now);
+                let spans =
+                    window_spans(&window, Provider::Claude, false, true, area_width, 2, now);
                 assert_eq!(spans.last().unwrap().content, expected);
                 assert!(Line::from(spans).width() <= usize::from(area_width - 2));
             }
@@ -1036,7 +1078,7 @@ mod tests {
             (Provider::Grok, false, 196),
             (Provider::Grok, true, 35),
         ] {
-            let spans = window_spans(&window, provider, short, true, 80, now);
+            let spans = window_spans(&window, provider, short, true, 80, 2, now);
             let countdown = countdown(&spans);
             assert_eq!(countdown.style.fg, Some(Color::Indexed(index)));
             assert_eq!(countdown.content, "2d 0h");
@@ -1062,8 +1104,8 @@ mod tests {
                 resets_at: reset.map(str::to_string),
                 resets_in_seconds: Some(1),
             };
-            let colored = window_spans(&window, Provider::Claude, false, true, 80, now);
-            let plain = window_spans(&window, Provider::Claude, false, false, 80, now);
+            let colored = window_spans(&window, Provider::Claude, false, true, 80, 2, now);
+            let plain = window_spans(&window, Provider::Claude, false, false, 80, 2, now);
             assert_eq!(countdown(&colored).style.fg, Some(Color::Indexed(index)));
             assert_eq!(countdown(&colored).content, text);
             // 色を使わないときは、statusline と同じく色も太字も付けない。
@@ -1099,6 +1141,7 @@ mod tests {
                 false,
                 true,
                 80,
+                2,
                 now,
             );
             let [
@@ -1131,7 +1174,7 @@ mod tests {
         }
         // 使用率が不明なら、バーと使用率の欄 (12 + 2 + 4 セル) を MUTED の `usage unknown` で埋める。
         // 消灯したバーや `--%` は 0% と見分けにくいので使わない。
-        let spans = window_spans(&window(None), Provider::Claude, false, true, 80, now);
+        let spans = window_spans(&window(None), Provider::Claude, false, true, 80, 2, now);
         let [label, _, unknown, reset_label, countdown, date] = &spans[..] else {
             panic!("{spans:?}");
         };
@@ -1146,7 +1189,15 @@ mod tests {
         assert!(spans.iter().all(|span| !span.content.contains('░')));
         assert!(spans.iter().all(|span| !span.content.contains('%')));
         // reset の位置は、使用率が分かる行と同じ列に揃う。
-        let known = window_spans(&window(Some(42.0)), Provider::Claude, false, true, 80, now);
+        let known = window_spans(
+            &window(Some(42.0)),
+            Provider::Claude,
+            false,
+            true,
+            80,
+            2,
+            now,
+        );
         let column = |spans: &[Span]| {
             spans
                 .iter()
@@ -1157,7 +1208,7 @@ mod tests {
         assert_eq!(column(&spans), column(&known));
     }
 
-    fn account(value: serde_json::Value) -> AccountOut {
+    fn account(value: serde_json::Value) -> CliAccount {
         let mut base = serde_json::json!({
             "profile":"Home", "provider":"claude", "ok":true, "plan":null,
             "email":null, "profile_email":null, "label":null, "group_label":null,
@@ -1182,7 +1233,7 @@ mod tests {
     fn account_lines_omit_resets_when_none_remain() {
         let now = parse_utc("2026-10-11T00:00:00Z").unwrap();
         let text = |value: serde_json::Value| {
-            account_lines(&account(value), false, 80, now)
+            account_lines(&account(value), false, 80, 2, now)
                 .iter()
                 .map(|line| {
                     line.spans
@@ -1220,7 +1271,7 @@ mod tests {
                 {"kind":"five_hour","remaining":0,"expires_at":null}
             ]
         }));
-        let lines = account_lines(&claude, true, 80, now);
+        let lines = account_lines(&claude, true, 80, 2, now);
         let fg = |text: &str| span(&lines, text).style.fg;
         // 見出し: provider 名は statusline の印と同じブランド色、名前とプランは LABEL。太字にしない。
         assert_eq!(fg("Claude"), Some(Color::Rgb(217, 119, 87)));
@@ -1263,6 +1314,7 @@ mod tests {
                 &account(serde_json::json!({"provider": provider})),
                 true,
                 80,
+                2,
                 now,
             );
             assert_eq!(
@@ -1274,13 +1326,13 @@ mod tests {
 
         // 取得の失敗: `Error:` は ALERT、メッセージは LABEL。
         let failed = account(serde_json::json!({"ok": false, "error": "fetch failed"}));
-        let lines = account_lines(&failed, true, 80, now);
+        let lines = account_lines(&failed, true, 80, 2, now);
         assert_eq!(fg_of(&lines, "Error: "), Some(Color::Indexed(196)));
         assert_eq!(fg_of(&lines, "fetch failed"), Some(Color::Indexed(245)));
 
         // 枠が無い行は MUTED。
         let empty = account(serde_json::json!({}));
-        let lines = account_lines(&empty, true, 80, now);
+        let lines = account_lines(&empty, true, 80, 2, now);
         assert_eq!(
             fg_of(&lines, "  No usage quota reported"),
             Some(Color::Indexed(242))
@@ -1294,7 +1346,7 @@ mod tests {
             "limit_observation": {"model":"grok-test","observed_at":observed.to_rfc3339(),
                                   "used_tokens":120,"limit_tokens":100}
         }));
-        let lines = account_lines(&limited, true, 80, now);
+        let lines = account_lines(&limited, true, 80, 2, now);
         let refused = format!(
             "refused 5m ago ({})",
             format_reset_at(observed.with_timezone(&Local), false)
@@ -1368,7 +1420,7 @@ mod tests {
                 .format("%m/%d")
                 .to_string()
         };
-        let report = |percent: f64, expiry: chrono::Duration| Report {
+        let report = |percent: f64, expiry: chrono::Duration| CliReport {
             generated_at: now.to_rfc3339(),
             accounts: vec![account(serde_json::json!({
                 "label": "home",
@@ -1436,8 +1488,8 @@ mod tests {
             }),
         ] {
             let account = account(value);
-            let colored = account_lines(&account, true, 80, now);
-            let plain = account_lines(&account, false, 80, now);
+            let colored = account_lines(&account, true, 80, 2, now);
+            let plain = account_lines(&account, false, 80, 2, now);
             assert!(
                 plain
                     .iter()
@@ -1478,6 +1530,7 @@ mod tests {
             false,
             false,
             100,
+            2,
             Utc::now(),
         ));
         let text = line
@@ -1497,6 +1550,7 @@ mod tests {
             false,
             false,
             40,
+            2,
             Utc::now(),
         ))
         .to_string();
@@ -1508,7 +1562,7 @@ mod tests {
     fn tui_shows_each_manual_reset_expiry_and_recent_grok_limit() {
         let expiry_a = (Utc::now() + chrono::Duration::days(1)).to_rfc3339();
         let expiry_b = (Utc::now() + chrono::Duration::days(2)).to_rfc3339();
-        let report: Report = serde_json::from_value(serde_json::json!({
+        let report: CliReport = serde_json::from_value(serde_json::json!({
             "generated_at": Utc::now().to_rfc3339(),
             "accounts": [
                 {"profile":"Home","provider":"claude","ok":true,"plan":null,
@@ -1601,7 +1655,7 @@ mod tests {
 
     #[test]
     fn short_terminal_keeps_an_oversized_account_visible() {
-        let report: Report = serde_json::from_value(serde_json::json!({
+        let report: CliReport = serde_json::from_value(serde_json::json!({
             "generated_at": "2026-10-10T00:00:00Z",
             "accounts": [{
                 "profile":"Home", "provider":"claude", "ok":true,
@@ -1640,7 +1694,7 @@ mod tests {
 
     #[test]
     fn overview_groups_periods_under_each_account_without_active_marker() {
-        let report: Report = serde_json::from_value(serde_json::json!({
+        let report: CliReport = serde_json::from_value(serde_json::json!({
             "generated_at": "2026-10-10T00:00:00Z",
             "accounts": [
                 {"profile":"Home", "provider":"claude", "ok":true, "plan":"Max",
@@ -1744,6 +1798,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fable_and_other_usage_gauges_start_in_the_same_column() {
+        let window =
+            |kind, used_percent| serde_json::json!({"kind": kind, "used_percent": used_percent});
+        let report = CliReport {
+            generated_at: "2026-10-10T00:00:00Z".into(),
+            accounts: vec![
+                account(serde_json::json!({
+                    "five_hour": window("five_hour", 47.0),
+                    "weekly": window("weekly", 60.0),
+                    "fable": window("weekly", 69.0)
+                })),
+                account(serde_json::json!({
+                    "profile": "Work",
+                    "weekly": window("weekly", 1.0),
+                    "fable": window("weekly", 0.0)
+                })),
+                account(serde_json::json!({
+                    "provider": "codex",
+                    "weekly": window("weekly", 10.0)
+                })),
+            ],
+        };
+        let app = sorted_app(SortKey::Provider, report);
+        for width in [48, 147] {
+            let lines = screen_lines(&app, width, 24);
+            let gauges: Vec<_> = lines
+                .iter()
+                .filter_map(|line| line.chars().position(|ch| matches!(ch, '█' | '░')))
+                .collect();
+            assert_eq!(gauges, [10; 6], "{lines:#?}");
+        }
+    }
+
     fn screen_lines(app: &App, width: u16, height: u16) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| draw(frame, app)).unwrap();
@@ -1758,7 +1846,7 @@ mod tests {
     }
 
     fn app_with_disk(warnings: Vec<String>) -> App {
-        let report: Report = serde_json::from_value(serde_json::json!({
+        let report: CliReport = serde_json::from_value(serde_json::json!({
             "generated_at": "2026-10-10T00:00:00Z",
             "accounts": [{
                 "profile":"Home", "provider":"claude", "ok":true,

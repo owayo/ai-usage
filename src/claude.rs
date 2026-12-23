@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use wreq::Client;
 
 use crate::http::get_json;
@@ -63,17 +64,44 @@ pub async fn fetch(client: &Client, cookies: &HashMap<String, String>) -> Result
         .ok()
         .and_then(|v| account_email(&v));
 
-    Ok(UsageRow::single(Usage {
+    Ok(UsageRow::single(parse_usage(&usage, email, Utc::now())))
+}
+
+fn parse_usage(usage: &Value, email: Option<String>, now: DateTime<Utc>) -> Usage {
+    Usage {
         email,
-        plan: None,
         short: parse_window(usage.get("five_hour"), WindowKind::FiveHour),
         long: parse_window(usage.get("seven_day"), WindowKind::Weekly),
-        manual_resets: Some(manual_resets_or_unknown(
-            usage.get("cedar_ember"),
-            Utc::now(),
-        )),
-        limit_observation: None,
-    }))
+        fable: parse_fable_window(usage),
+        manual_resets: Some(manual_resets_or_unknown(usage.get("cedar_ember"), now)),
+        ..Usage::default()
+    }
+}
+
+fn parse_fable_window(usage: &Value) -> Option<Window> {
+    let scoped = usage
+        .get("limits")
+        .and_then(Value::as_array)
+        .and_then(|limits| {
+            limits.iter().find(|limit| {
+                limit.get("kind").and_then(Value::as_str) == Some("weekly_scoped")
+                    && limit
+                        .pointer("/scope/model/display_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| name.eq_ignore_ascii_case("Fable"))
+                    && limit.pointer("/scope/surface").is_none_or(Value::is_null)
+            })
+        });
+    if let Some(limit) = scoped {
+        // percent は Fable 枠に対する割合。weekly_scoped_shares は総合週間枠に対する割合。
+        return Some(Window {
+            kind: WindowKind::Weekly,
+            used_percent: limit.get("percent").and_then(Value::as_f64),
+            resets_at: parse_reset_time(limit),
+        });
+    }
+    // モデル別の limits が導入される前の応答にも対応する。
+    parse_window(usage.get("seven_day_overage_included"), WindowKind::Weekly)
 }
 
 /// `cedar_ember` を読めないときは、完全リセットの回数だけを不明として返す。
@@ -188,22 +216,24 @@ fn pick_org(orgs: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn parse_window(v: Option<&serde_json::Value>, kind: WindowKind) -> Option<Window> {
+fn parse_window(v: Option<&Value>, kind: WindowKind) -> Option<Window> {
     let v = v?;
     if v.is_null() {
         return None;
     }
     let used = v.get("utilization").and_then(serde_json::Value::as_f64)?;
-    let resets_at = v
-        .get("resets_at")
-        .and_then(|r| r.as_str())
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&Utc));
     Some(Window {
         kind,
         used_percent: Some(used),
-        resets_at,
+        resets_at: parse_reset_time(v),
     })
+}
+
+fn parse_reset_time(v: &Value) -> Option<DateTime<Utc>> {
+    v.get("resets_at")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|time| time.with_timezone(&Utc))
 }
 
 #[cfg(test)]
@@ -500,6 +530,60 @@ mod tests {
             Some("c@x.test")
         );
         assert_eq!(account_email(&json!({})), None);
+    }
+
+    #[test]
+    fn reads_the_fable_scope_without_changing_the_overall_weekly_window() {
+        let mut payload = json!({
+            "seven_day": {"utilization": 57.0, "resets_at": "2026-06-20T00:00:00Z"},
+            "seven_day_overage_included": {"utilization": 88.0, "resets_at": null},
+            "limits": [
+                {"kind": "weekly_all", "percent": 57.0, "scope": null},
+                {"kind": "weekly_scoped", "percent": 90.0, "scope": {"model": {"display_name": "Sonnet"}}},
+                {
+                    "kind": "weekly_scoped",
+                    "percent": 0.0,
+                    "resets_at": "2026-06-21T12:30:00Z",
+                    "is_active": false,
+                    "scope": {"model": {"display_name": "Fable", "id": null}, "surface": null}
+                }
+            ]
+        });
+        let usage = parse_usage(&payload, None, Utc::now());
+        assert_eq!(usage.long.unwrap().used_percent, Some(57.0));
+        let fable = usage.fable.unwrap();
+        assert_eq!(fable.kind, WindowKind::Weekly);
+        assert_eq!(fable.used_percent, Some(0.0));
+        assert_eq!(
+            fable.resets_at,
+            Some("2026-06-21T12:30:00Z".parse().unwrap())
+        );
+
+        payload["limits"][2]["scope"]["model"]["display_name"] = json!("fable");
+        payload["limits"][2]["percent"] = Value::Null;
+        let unknown = parse_fable_window(&payload).unwrap();
+        assert!(unknown.used_percent.is_none());
+        assert_eq!(unknown.resets_at, fable.resets_at);
+    }
+
+    #[test]
+    fn reads_legacy_fable_windows_and_omits_absent_ones() {
+        let legacy = json!({"seven_day_overage_included": {"utilization": 19.0}});
+        assert_eq!(
+            parse_fable_window(&legacy).unwrap().used_percent,
+            Some(19.0)
+        );
+
+        let without = json!({
+            "seven_day": {"utilization": 57.0},
+            "seven_day_overage_included": null,
+            "limits": [
+                {"kind": "session", "percent": 100.0, "scope": {"model": {"display_name": "Fable"}}},
+                {"kind": "weekly_scoped", "percent": 90.0, "scope": {"model": {"display_name": "Fable"}, "surface": {}}}
+            ]
+        });
+        assert!(parse_fable_window(&without).is_none());
+        assert!(parse_fable_window(&json!({})).is_none());
     }
 
     #[test]

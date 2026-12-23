@@ -28,7 +28,7 @@ use serde::Serialize;
 
 use crate::SortKey;
 use crate::model::{Provider, WindowKind};
-use crate::report::{AccountOut, LimitObservationOut, Report};
+use crate::report::{CliAccount, CliReport, LimitObservationOut};
 
 /// 使用率が不明な窓に、バーと `--%` の代わりに出す文字。
 const UNKNOWN_USAGE: &str = "usage unknown";
@@ -213,14 +213,14 @@ pub fn write_stdout(text: &str) -> io::Result<()> {
 
 // ===== JSON 出力 =============================================================
 
-/// Report を SortKey に従って並び替えてシリアライズする。元の `Report` を
-/// clone せずに参照のみで並べ替えるため、`accounts` を `Vec<&AccountOut>` に
+/// CliReport を SortKey に従って並び替えてシリアライズする。元の `CliReport` を
+/// clone せずに参照のみで並べ替えるため、`accounts` を `Vec<&CliAccount>` に
 /// 差し替えた `OrderedReport` ラッパーを 1 回限りのシリアライズで使う。
-pub fn json(report: &Report, sort: SortKey) -> io::Result<()> {
+pub fn json(report: &CliReport, sort: SortKey) -> io::Result<()> {
     #[derive(Serialize)]
     struct OrderedReport<'a> {
         generated_at: &'a str,
-        accounts: Vec<&'a AccountOut>,
+        accounts: Vec<&'a CliAccount>,
     }
     let now = Utc::now();
     // JSON は table と同じく SortKey::Provider のときは入力順を維持する。

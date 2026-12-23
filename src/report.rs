@@ -108,7 +108,10 @@ pub struct Report {
 
 impl Report {
     pub fn build(reports: &[AccountReport]) -> Self {
-        let now = Utc::now();
+        Self::build_at(reports, Utc::now())
+    }
+
+    fn build_at(reports: &[AccountReport], now: DateTime<Utc>) -> Self {
         let accounts = reports
             .iter()
             .map(|r| match &r.usage {
@@ -154,6 +157,72 @@ impl Report {
     }
 }
 
+/// CLI のレポートでは、埋め込み API のアカウントに Fable 枠を足して平坦な JSON にする。
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CliAccount {
+    #[serde(flatten)]
+    pub(crate) account: AccountOut,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fable: Option<WindowOut>,
+}
+
+impl std::ops::Deref for CliAccount {
+    type Target = AccountOut;
+
+    fn deref(&self) -> &Self::Target {
+        &self.account
+    }
+}
+
+impl std::ops::DerefMut for CliAccount {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.account
+    }
+}
+
+#[cfg(test)]
+impl From<AccountOut> for CliAccount {
+    fn from(account: AccountOut) -> Self {
+        Self {
+            account,
+            fable: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CliReport {
+    pub(crate) generated_at: String,
+    pub(crate) accounts: Vec<CliAccount>,
+}
+
+impl CliReport {
+    pub(crate) fn from_reports(reports: &[AccountReport]) -> Self {
+        let now = Utc::now();
+        let Report {
+            generated_at,
+            accounts,
+        } = Report::build_at(reports, now);
+        let accounts = accounts
+            .into_iter()
+            .zip(reports)
+            .map(|(account, source)| CliAccount {
+                account,
+                fable: source
+                    .usage
+                    .as_ref()
+                    .ok()
+                    .and_then(|usage| usage.fable.as_ref())
+                    .map(|window| WindowOut::new(window, now)),
+            })
+            .collect();
+        Self {
+            generated_at,
+            accounts,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,11 +250,17 @@ mod tests {
                 used_percent: Some(42.0),
                 resets_at: None,
             }),
-            long: None,
-            manual_resets: None,
-            limit_observation: None,
+            fable: Some(Window {
+                kind: WindowKind::Weekly,
+                used_percent: Some(0.0),
+                resets_at: None,
+            }),
+            ..Usage::default()
         };
-        let report = Report::build(&[report_with(Ok(usage))]);
+        let reports = [report_with(Ok(usage))];
+        let original = serde_json::to_value(Report::build(&reports)).unwrap();
+        assert!(original["accounts"][0].get("fable").is_none());
+        let report = CliReport::from_reports(&reports);
         assert_eq!(report.accounts.len(), 1);
         let a = &report.accounts[0];
         assert!(a.ok);
@@ -201,7 +276,7 @@ mod tests {
         assert!(w.resets_at.is_none());
         assert!(w.resets_in_seconds.is_none());
 
-        // 公開 JSON key は互換性のため five_hour / weekly のまま。新しい kind だけを追加する。
+        // 公開 JSON key は互換性のため five_hour / weekly のまま。
         let json = serde_json::to_value(&report).unwrap();
         let account = &json["accounts"][0];
         assert!(account.get("five_hour").is_some());
@@ -209,6 +284,11 @@ mod tests {
         assert!(account.get("short").is_none());
         assert!(account.get("long").is_none());
         assert_eq!(account["five_hour"]["kind"], "five_hour");
+        assert!(account["weekly"].is_null());
+        assert_eq!(account["fable"]["kind"], "weekly");
+        let cached: CliReport = serde_json::from_value(json).unwrap();
+        let fable = cached.accounts[0].fable.as_ref().unwrap();
+        assert_eq!(fable.used_percent, Some(0.0));
     }
 
     #[test]
@@ -226,6 +306,16 @@ mod tests {
         // profile_email / label はエラー行でも保持される(表示名の解決に使うため)。
         assert_eq!(a.profile_email.as_deref(), Some("p@x.test"));
         assert_eq!(a.label.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn cli_account_without_fable_keeps_the_original_json() {
+        let report = CliReport::from_reports(&[report_with(Ok(Usage::default()))]);
+        let account = &report.accounts[0];
+        assert_eq!(
+            serde_json::to_vec(account).unwrap(),
+            serde_json::to_vec(&account.account).unwrap()
+        );
     }
 
     #[test]
@@ -264,8 +354,6 @@ mod tests {
         let past = Utc::now() - chrono::Duration::hours(3);
         let future = Utc::now() + chrono::Duration::hours(3);
         let usage = Usage {
-            email: None,
-            plan: None,
             short: Some(Window {
                 kind: WindowKind::FiveHour,
                 used_percent: Some(10.0),
@@ -276,8 +364,7 @@ mod tests {
                 used_percent: Some(20.0),
                 resets_at: Some(future),
             }),
-            manual_resets: None,
-            limit_observation: None,
+            ..Usage::default()
         };
         let report = Report::build(&[report_with(Ok(usage))]);
         let a = &report.accounts[0];
@@ -323,13 +410,14 @@ mod tests {
                 "weekly":null,"error":null
             }]
         }"#;
-        let report: Report = serde_json::from_str(json).unwrap();
+        let report: CliReport = serde_json::from_str(json).unwrap();
         assert_eq!(report.accounts[0].short.as_ref().unwrap().kind, None);
         assert_eq!(
             report.accounts[0].short.as_ref().unwrap().used_percent,
             Some(12.0)
         );
         assert!(report.accounts[0].manual_resets.is_none());
+        assert!(report.accounts[0].fable.is_none());
     }
 
     #[test]
