@@ -1379,7 +1379,7 @@ mod tests {
         };
         let mut app = App {
             warnings: Vec::new(),
-            report: Some(report(95.0, chrono::Duration::days(1))),
+            report: Some(report(95.0, chrono::Duration::days(2))),
             error: None,
             loading: false,
             scroll: 0,
@@ -1399,7 +1399,7 @@ mod tests {
         let marker = cell_at(buffer, "↻");
         assert_eq!(marker.fg, Color::Indexed(73));
         assert!(!marker.modifier.contains(Modifier::BOLD));
-        let deadline = date(chrono::Duration::days(1));
+        let deadline = date(chrono::Duration::days(2));
         assert_eq!(cell_at(buffer, &deadline).fg, Color::Indexed(196));
 
         // 同じ端末へ描き直すと、前の描画の色や太字はセルに残らない。
