@@ -19,10 +19,10 @@ pbkdf2 = "0.13.0"
 sha1 = "0.11.0"
 
 # 保存 / エンコード
-rusqlite = { version = "0.40.2" }
+rusqlite = { version = "0.41.1" }
 base64 = "0.23.1"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.154"
 
 # Chrome TLS/HTTP2 エミュレーション付き HTTP(replay した cf_clearance で Cloudflare を通す)
 # wreq 5.x / wreq-util 2.x は yank 済み(番号リセット: 5.3.0 → 0.15.3、現行系列は 0.16.x + 0.2.x)。
@@ -30,7 +30,7 @@ serde_json = "1.0.151"
 # システムプロキシ検出(旧 `macos-system-configuration`)を維持するため明示する。
 wreq = { version = "0.16.1", features = ["gzip", "brotli", "zstd", "deflate", "form", "system-proxy"] }
 wreq-util = "0.2.0"
-tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "time", "process"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "process"] }
 
 # CLI / 出力
 clap = { version = "4.6.7", features = ["derive"] }
@@ -39,13 +39,13 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 crossterm = "0.29"
 # statusline の手組みパディング用。table 側は comfy-table が内部で同じクレートを使って
 # 幅を計算するため、両レンダラーで文字幅の解釈を揃えられる(新規の推移的依存は増えない)。
-unicode-width = "0.2.2"
+unicode-width = "0.2.3"
 # 表示名を絵文字や結合文字の途中で切らないため、書記素の境界で切り詰める。
 unicode-segmentation = "1.13.3"
 chrono = { version = "0.4.45", features = ["serde"] }
 dirs = "7.0.0"
 anyhow = "1.0.104"
-toml = "1.1.6"
+toml = "1.1.8"
 
 # TUI のディスク欄 (src/disk/macos.rs)。Finder と同じ「利用可能」(パージ可能な領域を含む) は
 # NSURL のリソース値でしか取れない。objc2-foundation は必要なクラスだけを有効にし、CFURL 版
@@ -54,7 +54,7 @@ toml = "1.1.6"
 # マウント表を読むために使う。他の OS ではディスク欄が「取得できない」と表示するだけで、
 # ビルドは従来どおり通る。
 [target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2.190"
+libc = "0.2.191"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSObject", "NSString", "NSURL", "NSValue"] }
 
