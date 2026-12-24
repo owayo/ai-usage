@@ -1215,6 +1215,17 @@ fn read_cached_report(
     Ok(report)
 }
 
+/// TUI を開いたまま `--input` を読み直す。失敗は 1 行の見出しに出て右端で切れるので、原因を
+/// パスより先に置く。
+fn reread_cached_report(
+    path: &std::path::Path,
+    cli: &Cli,
+    excluded: &[model::Provider],
+) -> Result<report::CliReport> {
+    read_cached_report(path, cli, excluded)
+        .map_err(|error| anyhow::anyhow!("{}: {}", error.root_cause(), path.display()))
+}
+
 /// cached `--json` file から statusline を描画する。
 fn render_cached_statusline(
     path: &std::path::Path,
@@ -1329,9 +1340,9 @@ async fn run(cli: Cli) -> Result<()> {
             .input
             .as_deref()
             .expect("キャッシュ描画モードでは入力パスが存在する");
-        let read = || read_cached_report(path, &cli, &excluded);
-        let initial = read()?;
-        let refresh: render::TuiFetch<'_> = Box::new(|| Box::pin(async { read() }));
+        let initial = read_cached_report(path, &cli, &excluded)?;
+        let refresh: render::TuiFetch<'_> =
+            Box::new(|| Box::pin(async { reread_cached_report(path, &cli, &excluded) }));
         return run_tui(&cli, &cfg, diagnostics, Some(initial), Some(refresh)).await;
     }
 
@@ -2393,22 +2404,27 @@ mod tests {
         let dir = test_support::TempDir::new();
         let path = dir.path().join("usage.json");
         let cli = Cli::parse_from(["ai-usage", "--tui"]);
-        let failure = |cli: &Cli| {
-            let error = read_cached_report(&path, cli, &[]).err().unwrap();
+        let assert_failure = |cause: &str| {
+            let location = path.display().to_string();
+            let error = read_cached_report(&path, &cli, &[]).err().unwrap();
             let message = format!("{error:#}");
-            assert!(message.contains(&path.display().to_string()), "{message}");
-            message
+            assert!(message.contains(&location), "{message}");
+            assert!(message.contains(cause), "{message}");
+            // 開いたままの TUI では見出しの右端が切れるので、原因から始める。
+            let error = reread_cached_report(&path, &cli, &[]).err().unwrap();
+            let message = format!("{error:#}");
+            assert!(message.starts_with(cause), "{message}");
+            assert!(message.contains(&location), "{message}");
         };
 
         // ファイルが無い。原因だけでは、どのパスを読もうとしたのか分からない。
-        let cause = std::fs::read_to_string(&path).unwrap_err().to_string();
-        assert!(failure(&cli).contains(&cause));
+        assert_failure(&std::fs::read_to_string(&path).unwrap_err().to_string());
         // 書きかけの JSON。
         dir.write(
             "usage.json",
             r#"{"generated_at":"2026-07-01T00:00:00Z","accounts":["#,
         );
-        assert!(failure(&cli).contains("EOF"));
+        assert_failure("EOF while parsing");
 
         let reports =
             [Provider::Claude, Provider::Codex, Provider::Grok].map(|provider| AccountReport {
