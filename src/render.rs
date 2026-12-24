@@ -204,7 +204,7 @@ fn parse_utc(s: &str) -> Option<DateTime<Utc>> {
 
 /// 描画結果を stdout へ書き出す。`print!` 系は書き込みに失敗すると panic するため、
 /// `ai-usage --json | head` のように読み手が先に pipe を閉じた場合も含めて、
-/// 失敗を呼び出し元へ返す(`main` が broken pipe を正常終了として扱う)。
+/// 失敗を呼び出し元へ返す(`run_cli` が broken pipe を正常終了として扱う)。
 pub fn write_stdout(text: &str) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     stdout.write_all(text.as_bytes())?;

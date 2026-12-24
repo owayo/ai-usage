@@ -1,4 +1,5 @@
-//! Structured, non-printing entry point for applications. The caller owns Tokio.
+//! ほかのアプリケーションに組み込むための入口。結果を画面に出さず、構造化した値で返す。
+//! Tokio のランタイムは呼び出し側が用意する。
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::exit)]
 
 use std::path::PathBuf;
@@ -33,26 +34,18 @@ pub struct Snapshot {
     pub warnings: Vec<String>,
 }
 
-/// Uses the CLI's configuration, credential handling, cache and provider fetchers.
-/// Does not parse host arguments, print, install global handlers or create a runtime.
-/// May prompt for Keychain access; call only after an explicit user action.
+/// CLI と同じ設定・認証情報の扱い・キャッシュ・provider の取得処理を使って利用枠を集める。
+/// 組み込み先の引数を解析せず、画面への出力、プロセス全体のハンドラーの登録、
+/// ランタイムの作成も行わない。Keychain の確認画面が出ることがあるので、
+/// 利用者の明示的な操作を受けてから呼ぶ。
 pub async fn collect(options: CollectOptions) -> Result<Snapshot> {
-    // Parsing a fixed argument vector shares CLI defaults without reading host argv
-    // or using Parser::parse (which can exit the hosting application).
+    // 固定の引数を渡し、組み込み先の argv を読まずに CLI の既定値を共有する。
+    // `Parser::parse` は失敗時に組み込み先のプロセスごと終了させ得るため使わない。
     let cli = crate::Cli::try_parse_from(["ai-usage"])?;
     let diagnostics = diagnostics::Diagnostics::new(true);
     let cfg = config::load_with_diagnostics(options.config_path.as_deref(), &diagnostics);
     let excluded = crate::excluded_providers(&cli, &cfg);
-    let all_excluded = [
-        Provider::Claude,
-        Provider::Codex,
-        Provider::Antigravity,
-        Provider::PixelLab,
-        Provider::Grok,
-    ]
-    .iter()
-    .all(|p| excluded.contains(p));
-    if all_excluded {
+    if crate::excludes_every_provider(&excluded) {
         return Ok(Snapshot {
             report: report::Report::build(&[]),
             warnings: diagnostics.take(),

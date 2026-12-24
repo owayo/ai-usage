@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Datelike, Local, Utc};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -23,11 +23,13 @@ use super::reset::{
     FIVE_H_TH, WEEK_TH, format_reset_at, legacy_long_window_thresholds, window_thresholds,
 };
 use super::sort::sorted_refs;
-use super::{display_name, limit_observation_age, parse_utc};
+use super::{
+    display_name, legacy_long_window_label, limit_observation_age, parse_utc, window_label,
+};
 use crate::SortKey;
 use crate::diagnostics::Diagnostics;
 use crate::disk::{Monitor as DiskMonitor, Target as DiskTarget};
-use crate::model::{Provider, WindowKind};
+use crate::model::Provider;
 use crate::report::{CliAccount, CliReport, WindowOut};
 
 type FetchFuture<'a> = Pin<Box<dyn Future<Output = Result<CliReport>> + 'a>>;
@@ -77,6 +79,22 @@ impl App {
     fn move_scroll(&mut self, delta: isize) {
         let last = self.len().saturating_sub(1);
         self.scroll = self.scroll.min(last).saturating_add_signed(delta).min(last);
+    }
+
+    /// 押されたキーを画面の状態へ反映する。終了のキーなら `true` を返す。
+    fn handle_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
+            KeyCode::Up | KeyCode::Char('k') => self.move_scroll(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_scroll(1),
+            KeyCode::Home => self.scroll = 0,
+            KeyCode::End => self.scroll = self.len().saturating_sub(1),
+            KeyCode::PageUp => self.move_scroll(-10),
+            KeyCode::PageDown => self.move_scroll(10),
+            _ => {}
+        }
+        false
     }
 
     /// 取得結果を差し替える。期限順では、長期枠がリセットされた行などが更新で後ろへ動く。
@@ -201,24 +219,14 @@ pub async fn run(
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
 
+        // キー以外のイベント (画面サイズの変更など) では、描き直しだけを行う。
         while event::poll(Duration::ZERO)? {
             redraw = true;
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return Ok(());
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => app.move_scroll(-1),
-                    KeyCode::Down | KeyCode::Char('j') => app.move_scroll(1),
-                    KeyCode::Home => app.scroll = 0,
-                    KeyCode::End => app.scroll = app.len().saturating_sub(1),
-                    KeyCode::PageUp => app.move_scroll(-10),
-                    KeyCode::PageDown => app.move_scroll(10),
-                    _ => {}
-                },
-                Event::Resize(_, _) => {}
-                _ => {}
+            if let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+                && app.handle_key(key)
+            {
+                return Ok(());
             }
         }
     }
@@ -614,15 +622,14 @@ fn labelled_window_spans(
     spans
 }
 
+/// 枠のバッジ。`kind` の無い旧キャッシュには、statusline と同じ従来の値を使う。
 fn kind_label(window: &WindowOut, provider: Provider, short: bool) -> &'static str {
-    window.kind.map(WindowKind::label).unwrap_or(if short {
+    let legacy = if short {
         "5h"
     } else {
-        match provider {
-            Provider::PixelLab | Provider::Grok => "1m",
-            _ => "1w",
-        }
-    })
+        legacy_long_window_label(provider)
+    };
+    window_label(window.kind, legacy)
 }
 
 fn reset_text(window: &WindowOut, now: DateTime<Utc>) -> String {
@@ -650,9 +657,64 @@ fn reset_text(window: &WindowOut, now: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::WindowKind;
     use chrono::TimeZone;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn keys_scroll_within_the_list_and_only_the_documented_keys_quit() {
+        let day = |day: usize| format!("2026-10-{:02}T00:00:00Z", day % 28 + 1);
+        let dates: Vec<_> = (0..25).map(day).collect();
+        let accounts: Vec<_> = dates.iter().map(|date| ("Home", date.as_str())).collect();
+        let mut app = sorted_app(SortKey::Provider, reset_report(&accounts));
+        let last = accounts.len() - 1;
+
+        // (キー, 押した後の位置)。端では止まり、一覧の外へは出ない。
+        for (code, expected) in [
+            (KeyCode::Up, 0),
+            (KeyCode::Char('k'), 0),
+            (KeyCode::Down, 1),
+            (KeyCode::Char('j'), 2),
+            (KeyCode::Char('k'), 1),
+            (KeyCode::PageDown, 11),
+            (KeyCode::PageUp, 1),
+            (KeyCode::PageUp, 0),
+            (KeyCode::End, last),
+            (KeyCode::Down, last),
+            (KeyCode::PageDown, last),
+            (KeyCode::Home, 0),
+            // 割り当ての無いキーと、Ctrl を伴わない c は何もしない。
+            (KeyCode::Char('x'), 0),
+            (KeyCode::Char('c'), 0),
+            (KeyCode::Enter, 0),
+        ] {
+            assert!(!app.handle_key(KeyEvent::from(code)), "{code:?}");
+            assert_eq!(app.scroll, expected, "{code:?}");
+        }
+
+        for key in [
+            KeyEvent::from(KeyCode::Char('q')),
+            KeyEvent::from(KeyCode::Esc),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            assert!(app.handle_key(key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn keys_do_not_move_an_empty_or_unfetched_list() {
+        let mut app = sorted_app(SortKey::Provider, reset_report(&[]));
+        for fetched in [true, false] {
+            if !fetched {
+                app.report = None;
+            }
+            for code in [KeyCode::Down, KeyCode::End, KeyCode::PageDown, KeyCode::Up] {
+                assert!(!app.handle_key(KeyEvent::from(code)), "{code:?}");
+                assert_eq!(app.scroll, 0, "{code:?} fetched={fetched}");
+            }
+        }
+    }
 
     #[test]
     fn scroll_stays_in_range() {

@@ -62,7 +62,7 @@ pub fn is_retryable(error: &anyhow::Error) -> bool {
 ///
 /// PixelLab(Supabase)と Grok は refresh のたびに refresh token を rotation するが、
 /// ai-usage は Cookie / `auth.json` を書き戻さない読み取り専用ツールなので、保存された
-/// token の世代は進まない。ここで marker を残すと `main.rs` の `fetch_with_retry` が
+/// token の世代は進まない。ここで marker を残すと `lib.rs` の `fetch_with_retry` が
 /// provider の `fetch` 全体をやり直し、ディスク上の同じ(古い)refresh token をもう一度
 /// 送ってしまう。refresh の応答を受け取れなかった場合はサーバ側で rotation 済みか
 /// 判別できず、reuse detection を持つ発行側では session ごと失効し得る
@@ -217,58 +217,8 @@ pub async fn post_form(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::sync::mpsc;
-
-    /// 受けた順に決め打ちの応答を返す、テスト用の最小 HTTP/1.1 サーバー。
-    /// 受け取った各リクエスト(ヘッダー部とボディ)をそのまま channel で返す。
-    fn serve(responses: Vec<(u16, &'static str)>) -> (String, mpsc::Receiver<String>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let (sent, received) = mpsc::channel();
-        std::thread::spawn(move || {
-            for (status, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                let mut chunk = [0_u8; 1024];
-                loop {
-                    let read = stream.read(&mut chunk).unwrap();
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&chunk[..read]);
-                    let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let length = text[..end]
-                            .lines()
-                            .find_map(|line| line.strip_prefix("content-length:"))
-                            .and_then(|value| value.trim().parse::<usize>().ok())
-                            .unwrap_or(0);
-                        if request.len() >= end + 4 + length {
-                            break;
-                        }
-                    }
-                }
-                sent.send(String::from_utf8_lossy(&request).into_owned())
-                    .unwrap();
-                let response = format!(
-                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).unwrap();
-            }
-        });
-        (base, received)
-    }
-
-    /// 環境のプロキシ設定に左右されないよう、loopback のテストサーバーへ直接つなぐ。
-    fn test_client() -> Client {
-        Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap()
-    }
+    use crate::test_support::{http_client, read_request, serve};
+    use std::io::Write;
 
     #[tokio::test]
     async fn get_json_marks_only_transient_failures_as_retryable() {
@@ -279,7 +229,7 @@ mod tests {
             (401, r#"{"error":"invalid session"}"#),
             (200, "not json"),
         ]);
-        let client = test_client();
+        let client = http_client();
         let url = format!("{base}/usage");
 
         let ok = get_json(&client, &url, "a=b", Some("token"), Some("acct"))
@@ -341,10 +291,36 @@ mod tests {
                 drop(stream);
             }
         });
-        let error = get_json(&test_client(), &url, "", None, None)
+        let error = get_json(&http_client(), &url, "", None, None)
             .await
             .unwrap_err();
         assert!(is_retryable(&error), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn responses_cut_off_midway_are_retryable_for_every_method() {
+        // 応答の途中で切れた接続は、壊れた JSON ではなく一時的な通信失敗として扱う。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/usage", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                read_request(&mut stream);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"usage\":")
+                    .unwrap();
+            }
+        });
+        let client = http_client();
+        let get = get_json(&client, &url, "", None, None).await.unwrap_err();
+        let form = post_form(&client, &url, &[("a", "b")]).await.unwrap_err();
+        let json = post_json(&client, &url, "token", &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        for error in [get, form, json] {
+            assert!(is_retryable(&error), "{error:#}");
+            assert!(error.to_string().contains(&url), "{error:#}");
+        }
     }
 
     #[tokio::test]
@@ -354,7 +330,7 @@ mod tests {
             (401, r#"{"error":"invalid_grant"}"#),
             (200, "not json"),
         ]);
-        let client = test_client();
+        let client = http_client();
         let url = format!("{base}/token");
 
         let limited = post_form(&client, &url, &[("grant_type", "refresh_token")])

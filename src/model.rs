@@ -14,6 +14,15 @@ pub enum Provider {
 }
 
 impl Provider {
+    /// 全 provider。`rank` の順に並べる。
+    pub(crate) const ALL: [Provider; 5] = [
+        Provider::Claude,
+        Provider::Codex,
+        Provider::Antigravity,
+        Provider::PixelLab,
+        Provider::Grok,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Provider::Claude => "Claude",
@@ -222,6 +231,8 @@ mod tests {
             assert_eq!(provider.label(), label);
             assert_eq!(provider.rank(), rank);
         }
+        // 全 provider を除外したかの判定に使う一覧。漏れると、残った 1 つを取得しなくなる。
+        assert_eq!(Provider::ALL, cases.map(|(provider, _, _)| provider));
     }
 
     #[test]

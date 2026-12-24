@@ -19,6 +19,8 @@ mod profiles;
 mod render;
 pub mod report;
 mod sort;
+#[cfg(test)]
+mod test_support;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -397,19 +399,27 @@ struct Target {
 /// 他 provider の結果はそのまま出る。
 const JOB_DEADLINE: Duration = Duration::from_secs(20);
 
+/// 失敗した取得をやり直すまでの待ち時間。要素数がやり直す回数の上限になる。
+const RETRY_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(600),
+    Duration::from_millis(1500),
+    Duration::from_millis(2800),
+];
+
 /// transport error / 429 / 5xx / Cloudflare challenge のみ backoff 付きで retry する。
 /// 認証不正や parse error は待っても回復しないため即座に返す。
-async fn fetch_with_retry(clients: &http::Clients, fetch: &FetchSpec) -> Result<Vec<UsageRow>> {
-    const BACKOFF_MS: [u64; 3] = [600, 1500, 2800];
-    let mut attempt = 0;
+async fn fetch_with_retry<T, F>(backoff: &[Duration], mut fetch: impl FnMut() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let mut waits = backoff.iter();
     loop {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(BACKOFF_MS[attempt - 1])).await;
-        }
-        match fetch.fetch(clients).await {
-            Ok(rows) => return Ok(rows),
-            Err(e) if attempt < BACKOFF_MS.len() && http::is_retryable(&e) => attempt += 1,
-            Err(e) => return Err(e),
+        match fetch().await {
+            Err(error) if http::is_retryable(&error) => match waits.next() {
+                Some(wait) => tokio::time::sleep(*wait).await,
+                None => return Err(error),
+            },
+            result => return result,
         }
     }
 }
@@ -530,9 +540,8 @@ async fn run_jobs(
                     if idx > 0 {
                         tokio::time::sleep(Duration::from_millis(150 * idx as u64)).await;
                     }
-                    match tokio::time::timeout(JOB_DEADLINE, fetch_with_retry(&clients, &job.fetch))
-                        .await
-                    {
+                    let fetch = fetch_with_retry(&RETRY_BACKOFF, || job.fetch.fetch(&clients));
+                    match tokio::time::timeout(JOB_DEADLINE, fetch).await {
                         Ok(rows) => rows,
                         Err(_) => Err(anyhow::anyhow!(
                             "fetch timed out after {}s (including retries)",
@@ -1118,6 +1127,13 @@ fn excluded_providers(cli: &Cli, cfg: &config::Config) -> Vec<model::Provider> {
     excluded
 }
 
+/// 取得する provider が 1 つも残らないか。残らなければ Chrome も認証情報も読まずに終える。
+fn excludes_every_provider(excluded: &[model::Provider]) -> bool {
+    Provider::ALL
+        .iter()
+        .all(|provider| excluded.contains(provider))
+}
+
 fn excluded_browser_wants(excluded: &[model::Provider]) -> BrowserWants {
     BrowserWants {
         claude: excluded.contains(&model::Provider::Claude),
@@ -1197,6 +1213,25 @@ fn render_cached_statusline(
     Ok(())
 }
 
+/// `--tui` の画面を、CLI と設定で決まる並び順・色・ディスク欄で開く。
+async fn run_tui(
+    cli: &Cli,
+    cfg: &config::Config,
+    diagnostics: diagnostics::Diagnostics,
+    initial: Option<report::CliReport>,
+    refresh: Option<render::TuiFetch<'_>>,
+) -> Result<()> {
+    render::tui(
+        initial,
+        refresh,
+        cli.sort_key(),
+        color_enabled(cli.no_color),
+        diagnostics,
+        disk_targets(cli, cfg),
+    )
+    .await
+}
+
 /// fresh に fetch した report を CLI flag に応じた format で描画する。
 fn render_reports(
     cli: &Cli,
@@ -1227,7 +1262,7 @@ fn uses_cached_tui(cli: &Cli) -> bool {
     cli.tui && cli.input.is_some() && !cli.list_profiles && !cli.init_config
 }
 
-/// profile を検出し、info-only flag を処理してから usage を fetch/render する。
+/// Chrome の Local State から profile を検出する必要があるか判定する。
 fn needs_profile_discovery(cli: &Cli, excluded: &[model::Provider]) -> bool {
     // 一覧と設定生成は provider filter にかかわらず Chrome profile が必要。
     // OAuth provider 単独取得とキャッシュ描画では Local State を読まない。
@@ -1241,6 +1276,7 @@ fn needs_profile_discovery(cli: &Cli, excluded: &[model::Provider]) -> bool {
                 .any()
 }
 
+/// profile を検出し、info-only flag を処理してから usage を fetch/render する。
 async fn run(cli: Cli) -> Result<()> {
     // ディスク容量は利用枠と独立したモード。設定より前に分岐し、`--mount` があれば設定も
     // 読まない。Chrome・Keychain・ネットワーク・共有キャッシュにも触れない。
@@ -1274,7 +1310,10 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     if uses_cached_tui(&cli) {
-        let path = cli.input.as_ref().expect("checked input");
+        let path = cli
+            .input
+            .as_deref()
+            .expect("キャッシュ描画モードでは入力パスが存在する");
         let read = || -> Result<report::CliReport> {
             let data = std::fs::read_to_string(path)?;
             let mut report: report::CliReport = serde_json::from_str(&data)?;
@@ -1283,37 +1322,13 @@ async fn run(cli: Cli) -> Result<()> {
         };
         let initial = read()?;
         let refresh: render::TuiFetch<'_> = Box::new(|| Box::pin(async { read() }));
-        return render::tui(
-            Some(initial),
-            Some(refresh),
-            cli.sort_key(),
-            color_enabled(cli.no_color),
-            diagnostics,
-            disk_targets(&cli, &cfg),
-        )
-        .await;
+        return run_tui(&cli, &cfg, diagnostics, Some(initial), Some(refresh)).await;
     }
 
-    if [
-        Provider::Claude,
-        Provider::Codex,
-        Provider::Antigravity,
-        Provider::PixelLab,
-        Provider::Grok,
-    ]
-    .iter()
-    .all(|provider| excluded.contains(provider))
-    {
+    if excludes_every_provider(&excluded) {
         if cli.tui {
-            return render::tui(
-                Some(report::CliReport::from_reports(&[])),
-                None,
-                cli.sort_key(),
-                color_enabled(cli.no_color),
-                diagnostics,
-                disk_targets(&cli, &cfg),
-            )
-            .await;
+            let empty = report::CliReport::from_reports(&[]);
+            return run_tui(&cli, &cfg, diagnostics, Some(empty), None).await;
         }
         render_reports(&cli, &cfg, &[], None)?;
         return Ok(());
@@ -1365,42 +1380,23 @@ async fn run(cli: Cli) -> Result<()> {
         cli.refresh,
         diagnostics.clone(),
     )?;
-    if cli.tui {
-        let refresh: render::TuiFetch<'_> = Box::new(|| {
-            Box::pin(async {
-                let reports = fetch_reports(
-                    &root,
-                    &targets,
-                    want_antigravity,
-                    cfg.antigravity.as_ref(),
-                    want_grok,
-                    cfg.grok.as_ref(),
-                    &cache,
-                )
-                .await?;
-                Ok(report::CliReport::from_reports(&reports))
-            })
-        });
-        return render::tui(
-            None,
-            Some(refresh),
-            cli.sort_key(),
-            color_enabled(cli.no_color),
-            diagnostics,
-            disk_targets(&cli, &cfg),
+    let fetch = || {
+        fetch_reports(
+            &root,
+            &targets,
+            want_antigravity,
+            cfg.antigravity.as_ref(),
+            want_grok,
+            cfg.grok.as_ref(),
+            &cache,
         )
-        .await;
+    };
+    if cli.tui {
+        let refresh: render::TuiFetch<'_> =
+            Box::new(|| Box::pin(async { Ok(report::CliReport::from_reports(&fetch().await?)) }));
+        return run_tui(&cli, &cfg, diagnostics, None, Some(refresh)).await;
     }
-    let reports = fetch_reports(
-        &root,
-        &targets,
-        want_antigravity,
-        cfg.antigravity.as_ref(),
-        want_grok,
-        cfg.grok.as_ref(),
-        &cache,
-    )
-    .await?;
+    let reports = fetch().await?;
 
     let active = cli.statusline.then(|| active_target(&cli, &cfg)).flatten();
     render_reports(&cli, &cfg, &reports, active.as_ref())?;
@@ -1827,6 +1823,78 @@ mod tests {
         assert_eq!(reports[0].provider, Provider::Grok);
         assert!(reports[0].usage.is_ok());
         assert_eq!(diagnostics.take().len(), 1);
+    }
+
+    #[test]
+    fn a_broken_cookie_store_is_skipped_and_the_rest_follow_the_wanted_providers() {
+        let root = test_support::TempDir::new();
+        let sessions = [
+            ("claude", ".claude.ai", "sessionKey"),
+            (
+                "codex",
+                ".chatgpt.com",
+                "__Secure-next-auth.session-token.0",
+            ),
+            ("pixellab", "www.pixellab.ai", "supabase-auth-token"),
+        ];
+        // SQLite ではないファイル。Chrome の更新や書き込みの途中でも読めないことがある。
+        root.write("Broken/Cookies", "not a database");
+        for (dir, value) in [("All", "X'01'"), ("SignedOut", "X''")] {
+            let db = root.write(&format!("{dir}/Cookies"), "");
+            let conn = rusqlite::Connection::open(db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cookies (host_key TEXT, name TEXT, encrypted_value BLOB);",
+            )
+            .unwrap();
+            for (_, host, name) in sessions {
+                conn.execute_batch(&format!(
+                    "INSERT INTO cookies VALUES ('{host}', '{name}', {value});"
+                ))
+                .unwrap();
+            }
+        }
+        let wants = |claude, codex, pixellab| BrowserWants {
+            claude,
+            codex,
+            pixellab,
+        };
+        let target = |dir: &str, wants| Target {
+            profile: profile(dir, dir),
+            label: None,
+            wants,
+        };
+        let targets = [
+            target("Broken", BrowserWants::all()),
+            // 値の空いた Cookie は、サインアウト済みとして数えない。
+            target("SignedOut", BrowserWants::all()),
+            target("All", BrowserWants::all()),
+            target("All", wants(false, true, false)),
+            target("All", wants(true, false, true)),
+        ];
+        let diagnostics = diagnostics::Diagnostics::new(true);
+        let key = ChromeKey::default();
+        let jobs = chrome_jobs(root.path(), &targets, &key, &diagnostics).unwrap();
+
+        let providers: Vec<_> = jobs.iter().map(|job| job.fetch.provider()).collect();
+        assert_eq!(
+            providers,
+            [
+                Provider::Claude,
+                Provider::Codex,
+                Provider::PixelLab,
+                Provider::Codex,
+                Provider::Claude,
+                Provider::PixelLab,
+            ]
+        );
+        let warnings = diagnostics.take();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let path = root.path().join("Broken/Cookies");
+        assert!(warnings[0].contains("skipping Chrome profile Broken"));
+        assert!(warnings[0].contains(&path.display().to_string()));
+        assert!(warnings[0].contains("not a database"), "{warnings:?}");
+        // サインインの有無を調べる段階では、Keychain に触れない。
+        assert!(key.get().is_none());
     }
 
     #[test]
@@ -2268,6 +2336,57 @@ mod tests {
         filter_cached_report(&mut cached, &explicit, &excluded);
         assert_eq!(cached.accounts.len(), 1);
         assert_eq!(cached.accounts[0].provider, Provider::Grok);
+    }
+
+    #[test]
+    fn a_run_ends_early_only_when_every_provider_is_excluded() {
+        assert!(excludes_every_provider(&Provider::ALL));
+        assert!(!excludes_every_provider(&[]));
+        // 1 つでも残っていれば取得する。
+        for kept in Provider::ALL {
+            let excluded: Vec<_> = Provider::ALL.into_iter().filter(|p| *p != kept).collect();
+            assert!(!excludes_every_provider(&excluded), "{kept:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_transient_failures_are_retried_up_to_the_backoff_length() {
+        // `failures` 回失敗してから成功する取得を、待ち時間 0 の 3 回までのやり直しで試す。
+        async fn attempt(failures: usize, transient: bool) -> (Result<usize>, usize) {
+            let calls = std::cell::Cell::new(0);
+            let result = fetch_with_retry(&[Duration::ZERO; 3], || {
+                let call = calls.get() + 1;
+                calls.set(call);
+                async move {
+                    if call > failures {
+                        Ok(call)
+                    } else if transient {
+                        // provider が付ける文脈で包まれていても、marker は chain から見つける。
+                        Err(http::retryable_error(format!("HTTP 503 #{call}")).context("usage"))
+                    } else {
+                        Err(anyhow::anyhow!("HTTP 401 #{call}"))
+                    }
+                }
+            })
+            .await;
+            (result, calls.get())
+        }
+
+        // 成功したら、やり直さない。
+        assert!(matches!(attempt(0, true).await, (Ok(1), 1)));
+        // 一時的な失敗は、3 回目のやり直しまでに回復すれば成功として返す。
+        assert!(matches!(attempt(1, true).await, (Ok(2), 2)));
+        assert!(matches!(attempt(3, true).await, (Ok(4), 4)));
+        // 回復しなければ、最後の失敗を返して止まる。
+        let (result, calls) = attempt(usize::MAX, true).await;
+        assert_eq!(calls, 4);
+        assert!(format!("{:#}", result.unwrap_err()).contains("HTTP 503 #4"));
+        // 認証の失敗は待っても回復しない。同じ認証情報を送り直さず、すぐに返す。
+        let (result, calls) = attempt(usize::MAX, false).await;
+        assert_eq!(calls, 1);
+        assert_eq!(result.unwrap_err().to_string(), "HTTP 401 #1");
+        // 待ち時間は、1 job の期限の中に収まる。
+        assert!(RETRY_BACKOFF.iter().sum::<Duration>() < JOB_DEADLINE);
     }
 
     #[test]
