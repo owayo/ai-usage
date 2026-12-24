@@ -1830,7 +1830,7 @@ mod tests {
         .collect();
         let diagnostics = diagnostics::Diagnostics::new(true);
         let key = ChromeKey::default();
-        // Discovery failures must be diagnosed again on the next collection, not cached.
+        // 読めないプロファイルは覚えておかず、次の取得でも調べ直して警告する。
         for _ in 0..2 {
             let jobs = chrome_jobs(&fixture.0, &targets, &key, &diagnostics).unwrap();
             assert_eq!(jobs.len(), 1);
@@ -1843,7 +1843,7 @@ mod tests {
             assert!(key.get().is_none());
         }
 
-        // An OAuth cache hit must still reach the caller with the captured warning.
+        // プロファイルを読めない警告が出ても、キャッシュにある OAuth の結果は返し、警告も残す。
         let grok = config::GrokCfg {
             auth_path: Some(fixture.0.join("auth.json").to_string_lossy().into_owned()),
             ..Default::default()

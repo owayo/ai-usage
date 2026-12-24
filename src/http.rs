@@ -303,7 +303,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/usage", listener.local_addr().unwrap());
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
+            for stream in listener.incoming().take(3) {
                 let mut stream = stream.unwrap();
                 read_request(&mut stream);
                 stream
@@ -317,9 +317,11 @@ mod tests {
         let json = post_json(&client, &url, "token", &serde_json::json!({}))
             .await
             .unwrap_err();
-        for error in [get, form, json] {
+        for (method, error) in [("GET", get), ("POST", form), ("POST", json)] {
             assert!(is_retryable(&error), "{error:#}");
-            assert!(error.to_string().contains(&url), "{error:#}");
+            // 送信の失敗も再試行の対象なので、ヘッダーを受け取った後の失敗であることを文言で確かめる。
+            let phase = format!("reading {method} response from {url}");
+            assert!(error.to_string().starts_with(&phase), "{error:#}");
         }
     }
 

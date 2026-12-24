@@ -78,7 +78,7 @@ fn assert_shared_refresh_failure(response_status: &'static str) {
                 }
                 Err(error) => panic!("{error}"),
             };
-            // Accepted sockets can inherit O_NONBLOCK on macOS.
+            // macOS では、accept したソケットが待受側の O_NONBLOCK を引き継ぐことがある。
             stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
