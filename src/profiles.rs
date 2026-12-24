@@ -24,7 +24,8 @@ pub fn discover(root: &Path) -> Result<Vec<Profile>> {
     let local_state = root.join("Local State");
     let data = std::fs::read_to_string(&local_state)
         .with_context(|| format!("reading {}", local_state.display()))?;
-    let local_state: serde_json::Value = serde_json::from_str(&data)?;
+    let local_state: serde_json::Value = serde_json::from_str(&data)
+        .with_context(|| format!("parsing {}", local_state.display()))?;
     let cache = local_state
         .pointer("/profile/info_cache")
         .and_then(|v| v.as_object())
@@ -118,9 +119,13 @@ mod tests {
         let err = discover(&root).unwrap_err().to_string();
         assert!(err.contains("Local State"), "path が message に無い: {err}");
 
-        // JSON として壊れている。
+        // JSON として壊れている。`skipping Chrome profiles: …` にそのまま出るため、解析位置だけでは
+        // どのファイルの話か分からない。path と原因の両方を残す。
         std::fs::write(root.join("Local State"), "{ not json").unwrap();
-        assert!(discover(&root).is_err());
+        let err = format!("{:#}", discover(&root).unwrap_err());
+        let path = root.join("Local State").display().to_string();
+        assert!(err.contains(&path), "path が message に無い: {err}");
+        assert!(err.contains("line 1 column"), "原因が伝わらない: {err}");
 
         // JSON ではあるが profile.info_cache が無い。
         std::fs::write(root.join("Local State"), r#"{"profile":{}}"#).unwrap();
