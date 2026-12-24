@@ -1195,8 +1195,22 @@ fn parse_provider(s: &str) -> Option<model::Provider> {
     }
 }
 
-/// cached `--json` file から statusline を描画する。読み込み・解析の失敗は、
+/// `--input` の report を読み、`--only` と除外の設定を適用する。読み込み・解析の失敗は、
 /// 正常なアカウント 0 件と区別できるよう、パスと原因を付けて返す。
+fn read_cached_report(
+    path: &std::path::Path,
+    cli: &Cli,
+    excluded: &[model::Provider],
+) -> Result<report::CliReport> {
+    let data = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read usage cache {}", path.display()))?;
+    let mut report: report::CliReport = serde_json::from_str(&data)
+        .with_context(|| format!("failed to parse usage cache {}", path.display()))?;
+    filter_cached_report(&mut report, cli, excluded);
+    Ok(report)
+}
+
+/// cached `--json` file から statusline を描画する。
 fn render_cached_statusline(
     path: &std::path::Path,
     cli: &Cli,
@@ -1204,11 +1218,7 @@ fn render_cached_statusline(
     excluded: &[model::Provider],
     active: Option<&render::ActiveTarget>,
 ) -> Result<()> {
-    let data = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read statusline cache {}", path.display()))?;
-    let mut report: report::CliReport = serde_json::from_str(&data)
-        .with_context(|| format!("failed to parse statusline cache {}", path.display()))?;
-    filter_cached_report(&mut report, cli, excluded);
+    let report = read_cached_report(path, cli, excluded)?;
     render::statusline(&report, active, cli.sort_key(), &statusline_opts(cli, cfg))?;
     Ok(())
 }
@@ -1314,12 +1324,7 @@ async fn run(cli: Cli) -> Result<()> {
             .input
             .as_deref()
             .expect("キャッシュ描画モードでは入力パスが存在する");
-        let read = || -> Result<report::CliReport> {
-            let data = std::fs::read_to_string(path)?;
-            let mut report: report::CliReport = serde_json::from_str(&data)?;
-            filter_cached_report(&mut report, &cli, &excluded);
-            Ok(report)
-        };
+        let read = || read_cached_report(path, &cli, &excluded);
         let initial = read()?;
         let refresh: render::TuiFetch<'_> = Box::new(|| Box::pin(async { read() }));
         return run_tui(&cli, &cfg, diagnostics, Some(initial), Some(refresh)).await;
@@ -2347,6 +2352,56 @@ mod tests {
             let excluded: Vec<_> = Provider::ALL.into_iter().filter(|p| *p != kept).collect();
             assert!(!excludes_every_provider(&excluded), "{kept:?}");
         }
+    }
+
+    #[test]
+    fn cached_reports_name_the_file_on_failure_and_apply_the_filters() {
+        // statusline と TUI の `--input` が共有する読み込み。
+        let dir = test_support::TempDir::new();
+        let path = dir.path().join("usage.json");
+        let cli = Cli::parse_from(["ai-usage", "--tui"]);
+        let failure = |cli: &Cli| {
+            let error = read_cached_report(&path, cli, &[]).err().unwrap();
+            let message = format!("{error:#}");
+            assert!(message.contains(&path.display().to_string()), "{message}");
+            message
+        };
+
+        // ファイルが無い。原因だけでは、どのパスを読もうとしたのか分からない。
+        let cause = std::fs::read_to_string(&path).unwrap_err().to_string();
+        assert!(failure(&cli).contains(&cause));
+        // 書きかけの JSON。
+        dir.write(
+            "usage.json",
+            r#"{"generated_at":"2026-07-01T00:00:00Z","accounts":["#,
+        );
+        assert!(failure(&cli).contains("EOF"));
+
+        let reports =
+            [Provider::Claude, Provider::Codex, Provider::Grok].map(|provider| AccountReport {
+                profile_name: "Work".into(),
+                profile_email: None,
+                label: None,
+                provider,
+                group_label: None,
+                usage: Ok(Default::default()),
+            });
+        let text = serde_json::to_string(&report::CliReport::from_reports(&reports)).unwrap();
+        dir.write("usage.json", text);
+        let providers = |cli: &Cli, excluded: &[Provider]| {
+            read_cached_report(&path, cli, excluded)
+                .unwrap()
+                .accounts
+                .iter()
+                .map(|account| account.provider)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            providers(&cli, &[Provider::Codex]),
+            [Provider::Claude, Provider::Grok]
+        );
+        let only = Cli::parse_from(["ai-usage", "--tui", "--only", "codex"]);
+        assert_eq!(providers(&only, &[]), [Provider::Codex]);
     }
 
     #[tokio::test]
