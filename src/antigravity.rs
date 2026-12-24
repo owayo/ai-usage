@@ -582,8 +582,9 @@ async fn supports_usage(agy: &Path) -> bool {
     command_output(agy, &["--version"])
         .await
         .is_ok_and(|output| {
-            parse_version(&String::from_utf8_lossy(&output.stdout))
-                .is_some_and(|version| version >= CLI_MIN_VERSION)
+            output.status.success()
+                && parse_version(&String::from_utf8_lossy(&output.stdout))
+                    .is_some_and(|version| version >= CLI_MIN_VERSION)
         })
 }
 
@@ -591,35 +592,43 @@ async fn supports_usage(agy: &Path) -> bool {
 /// サインインの手続きを始めさせないため。
 async fn cli_usage(agy: &Path) -> Result<Vec<UsageRow>> {
     let run = async |args: &[&str]| {
-        command_output(agy, args)
+        let output = command_output(agy, args)
             .await
-            .with_context(|| format!("running {}", agy.display()))
+            .with_context(|| format!("running {}", agy.display()))?;
+        ensure!(
+            output.status.success(),
+            "`agy {}` failed: {}",
+            args.join(" "),
+            failure_reason(&output)
+        );
+        Ok(output.stdout)
     };
     let login = run(&["login", "--status"]).await?;
-    ensure!(
-        login.status.success(),
-        "agy is not signed in — run `agy login`"
-    );
     // `Signed in as you@example.com (Google OAuth).` の形。文面が変わっても枠は表示する。
-    let email = String::from_utf8_lossy(&login.stdout)
+    let email = String::from_utf8_lossy(&login)
         .split_whitespace()
         .find(|word| word.contains('@'))
         .map(str::to_string);
     let usage = run(&["usage", "--json"]).await?;
-    if !usage.status.success() {
-        let stderr = String::from_utf8_lossy(&usage.stderr);
-        let reason = stderr.trim().trim_start_matches("Error: ");
-        bail!(
-            "`agy usage` failed: {}",
-            reason.chars().take(160).collect::<String>()
-        );
-    }
-    let usage: Value =
-        serde_json::from_slice(&usage.stdout).context("parsing `agy usage` output")?;
+    let usage: Value = serde_json::from_slice(&usage).context("parsing `agy usage` output")?;
     let data = usage
         .pointer("/command/data")
         .context("`agy usage` returned no quota data")?;
     parse_summary(data, email, None)
+}
+
+/// 失敗した `agy` が標準エラーに書いた理由。`Error: ` の行があれば、前後の警告や使い方は除く。
+/// 何も書かずに終わったときは終了状態を返す。
+fn failure_reason(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Error: "))
+        .unwrap_or(stderr.trim());
+    if reason.is_empty() {
+        return output.status.to_string();
+    }
+    reason.chars().take(160).collect()
 }
 
 /// `agy --version` の `1.6.4` を比較できる形にする。`1.7.0-beta` の接尾辞は見ない。版に続けて
@@ -904,6 +913,8 @@ mod tests {
     }
 
     const SIGNED_IN: &str = "echo 'Signed in as you@example.com (Google OAuth).'";
+    const SIGNED_OUT: &str =
+        "echo \"Error: not signed in; run 'agy login' to sign in\" >&2; exit 1";
     /// `agy` を模したスクリプトが、混み合った環境でも終わる長さ。
     const AMPLE: Duration = Duration::from_secs(30);
     /// VS Code 系の起動コマンドは、版・commit・CPU の種類を 1 行ずつ返す。
@@ -930,7 +941,7 @@ mod tests {
         });
         let dir = TempDir::new();
         dir.write("usage.json", output.to_string());
-        let agy = fake_agy(&dir, "1.6.4", SIGNED_IN, "cat \"${0%/*}/usage.json\"");
+        let agy = fake_agy(&dir, "1.6.4", SIGNED_IN, "/bin/cat \"${0%/*}/usage.json\"");
 
         let rows = cli_fetch(&[agy], AMPLE).await.unwrap().unwrap();
         assert_eq!(rows.len(), 2);
@@ -959,8 +970,15 @@ mod tests {
 
     #[tokio::test]
     async fn agy_command_is_not_asked_for_usage_when_unsupported_or_signed_out() {
-        // 古い版と、版の分からない出力では、`--version` より先へ進まない。
-        for version in ["1.5.27", "0.99.99", "unknown", "", IDE_VERSION] {
+        // 古い版、版の分からない出力、版の表示の失敗では、`--version` より先へ進まない。
+        for version in [
+            "1.5.27",
+            "0.99.99",
+            "unknown",
+            "",
+            IDE_VERSION,
+            "1.6.4; exit 1",
+        ] {
             let dir = TempDir::new();
             let agy = fake_agy(&dir, version, SIGNED_IN, "echo '{}'");
             assert!(
@@ -969,11 +987,14 @@ mod tests {
             );
             assert_eq!(agy_calls(&dir), "/ --version\n", "{version}");
         }
-        // 未サインインなら、サインインの方法を添えて失敗する。
+        // 未サインインなら、サインインの方法を添えた `agy` の文で失敗する。
         let dir = TempDir::new();
-        let agy = fake_agy(&dir, "1.5.28", "exit 1", "echo '{}'");
+        let agy = fake_agy(&dir, "1.5.28", SIGNED_OUT, "echo '{}'");
         let error = cli_fetch(&[agy], AMPLE).await.unwrap_err().to_string();
-        assert!(error.contains("agy login"), "{error}");
+        assert_eq!(
+            error,
+            "`agy login --status` failed: not signed in; run 'agy login' to sign in"
+        );
         assert_eq!(agy_calls(&dir), "/ --version\n/ login --status\n");
     }
 
@@ -985,7 +1006,7 @@ mod tests {
             r#"{"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
                 {"window": "weekly", "remaining_fraction": 0.25}]}]}}}"#,
         );
-        let usage = "cat \"${0%/*}/usage.json\"";
+        let usage = "/bin/cat \"${0%/*}/usage.json\"";
         let candidates = [
             // 実行の許可が無いファイル。
             ide.write("broken/agy", "#!/bin/sh\necho 1.6.4\n"),
@@ -1016,14 +1037,16 @@ mod tests {
     #[tokio::test]
     async fn a_stuck_agy_leaves_time_for_oauth() {
         let dir = TempDir::new();
-        let agy = [fake_agy(&dir, "1.6.4", "exec sleep 30", "echo '{}'")];
+        let agy = [fake_agy(&dir, "1.6.4", "exec /bin/sleep 30", "echo '{}'")];
         let started = Instant::now();
-        let deadline = started + OAUTH_RESERVE + Duration::from_millis(500);
+        let limit = Duration::from_millis(500);
+        let deadline = started + OAUTH_RESERVE + limit;
         let rows = cli_or_oauth(&agy, deadline, || async { Ok(oauth_rows()) })
             .await
             .unwrap();
         assert_eq!(rows[0].group_label.as_deref(), Some("OAuth"));
-        assert!(started.elapsed() < OAUTH_RESERVE);
+        // すぐに失敗したのではなく、`agy` の持ち時間いっぱいまで待ってから進んだこと。
+        assert!((limit..OAUTH_RESERVE).contains(&started.elapsed()));
     }
 
     #[tokio::test]
@@ -1095,8 +1118,18 @@ mod tests {
         for (usage, reason) in [
             (
                 "echo 'Error: retrieving quota summary: offline' >&2; exit 1",
-                "`agy usage` failed: retrieving quota summary: offline",
+                "`agy usage --json` failed: retrieving quota summary: offline",
             ),
+            // 警告と使い方に挟まれていても、理由の行だけを見せる。
+            (
+                "printf 'Warning: old\\nError: unknown flag\\nUsage: agy\\n' >&2; exit 2",
+                "`agy usage --json` failed: unknown flag",
+            ),
+            (
+                "echo offline >&2; exit 1",
+                "`agy usage --json` failed: offline",
+            ),
+            ("exit 3", "`agy usage --json` failed: exit status: 3"),
             ("echo 'not json'", "parsing `agy usage` output"),
             (
                 "echo '{\"status\":\"SUCCESS\"}'",
