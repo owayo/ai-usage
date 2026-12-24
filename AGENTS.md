@@ -204,11 +204,12 @@ its port. The server and the client live in `src/test_support.rs`; use them, and
 The same helpers drive the Grok refresh (token rotation, the new expiry, and which
 failures ask for a new login) and the search for a refusal at the end of the CLI log.
 `lib.rs` also tests that a run ends early only when every provider is excluded, that a
-cached report names its file when it cannot be read, that only transient failures are
-retried, and that one broken cookie store does not hide the others. The TUI key handling
-is tested through `App::handle_key` without a terminal. The CLI tests add `--debug`
-(stderr only), the default config path under `XDG_CONFIG_HOME`, the modes that fail
-without Chrome, and `--tui` without a terminal.
+cached report names its file when it cannot be read (with the cause first when an open
+TUI rereads it, because its one-line header is cut off at the right), that only transient
+failures are retried, and that one broken cookie store does not hide the others. The TUI
+key handling is tested through `App::handle_key` without a terminal. The CLI tests add
+`--debug` (stderr only), the default config path under `XDG_CONFIG_HOME`, the modes that
+fail without Chrome, and `--tui` without a terminal.
 
 The disk panel adds capacity normalization (important-usage capacity of `0`, missing,
 or above the total falls back to plain free space with an unknown purgeable size; a
@@ -396,6 +397,8 @@ must not infer a period from the provider.
   everything else the long one. Never label by position: ChatGPT Free and Go return
   their only window as `primary_window` with `2592000` seconds (30 days) and
   `secondary_window: null`. The position is used only when the length is missing.
+  Codex's cache keys start with `codex-v2-` because older versions saved the 30-day
+  window as weekly, and a cached row does not keep the length needed to correct it.
 - **Claude Fable** — `parse_fable_window` in `claude.rs` reads the `limits[]` entry
   with `kind: "weekly_scoped"`, `scope.model.display_name` `Fable`, and a null or
   absent `scope.surface`; `percent` is the share of the Fable window itself.
@@ -553,13 +556,15 @@ Quota sources, tried in this order (1 and 3 follow CodexBar; for 2 see
    same groups in snake_case under `/command/data` (`name`, `buckets[].id`,
    `remaining_fraction`, `reset_time`). `agy_candidates` lists `agy` in the absolute
    directories on `PATH`, then `~/.local/bin`, and `cli_fetch` uses the first one whose
-   `--version` is 1.5.28 or later. That release added `login --status` and stopped
-   reporting an unknown remainder as `0`; an older `agy` may take `usage` as a prompt and
-   spend quota. The check also skips the IDE's launcher, which can be on `PATH` under the
-   same name. `cli_usage` then runs `agy login --status`, because a usage display must not
-   start a sign-in. `agy` runs in `/` with no stdin. Do not look for `agy`'s CSRF token or
-   read its credentials from the Keychain. A configured `token_path` turns this source off,
-   because `agy` may be signed in to a different account.
+   `--version` succeeds and reports 1.5.28 or later. That release added `login --status`
+   and stopped reporting an unknown remainder as `0`; an older `agy` may take `usage` as a
+   prompt and spend quota. The check also skips the IDE's launcher, which can be on `PATH`
+   under the same name. `cli_usage` then runs `agy login --status`, because a usage display
+   must not start a sign-in. When either command fails, the error quotes the `Error:` line
+   that `agy` wrote to stderr (up to 160 characters), which already says how to sign in; do
+   not guess the cause from the exit status. `agy` runs in `/` with no stdin. Do not look
+   for `agy`'s CSRF token or read its credentials from the Keychain. A configured
+   `token_path` turns this source off, because `agy` may be signed in to a different account.
 3. **OAuth remote** — `POST https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`
    with `Authorization: Bearer <token>`, returning Gemini per-model **daily**
    buckets (`{buckets:[{modelId, remainingFraction, resetTime}]}`; body `{}`).
@@ -728,10 +733,15 @@ only the history disappears, and the usage stays unknown.
 
 Normal fetches now share `src/cache.rs` across table / JSON / statusline / TUI.
 The slot is provider + canonical source path; labels and CLI output filters do
-not affect it. Entries store typed usage rows and credential fingerprints, never
-credential values. Chrome fingerprints hash session-cookie ciphertext (plus the
-Claude organization) from a read-only, WAL-aware connection. Keychain and cookie
-decryption are lazy and skipped on a hit. OAuth fingerprints use file metadata.
+not affect it. When rows saved by older versions would be wrong or incomplete, change
+the provider's key prefix in `cache::key` (`claude-v2-`, `codex-v2-`, `antigravity-v2-`);
+old and new binaries then keep separate entries. Entries store typed usage rows and credential
+fingerprints, never credential values. Chrome fingerprints hash session-cookie
+ciphertext (plus the Claude organization) from a read-only, WAL-aware connection.
+Keychain and cookie decryption are lazy and skipped on a hit. OAuth fingerprints use
+file metadata. Antigravity's also records whether `token_path` is set: the same file
+can be found without it, and the cached rows may then come from an `agy` that is signed
+in to a different account.
 Successful results live for `--cache-ttl` seconds (default 120), provider errors for up to
 15 seconds. Local credential-read failures are never cached. `--refresh` / TTL 0 still share updates completed after the request
 began. Hold one stable OS lock per source, re-read after acquiring it, and never

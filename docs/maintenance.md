@@ -8,10 +8,10 @@ Each section records a dependency update and code review. Changes address reprod
 
 | Reproduction | Evidence | Fix and regression coverage |
 |---|---|---|
-| Fetch Antigravity usage with `agy` 1.5.32 or later | The row failed with `no ~/.gemini Antigravity token found` while `agy` 1.6.4 was running. `agy` 1.5.32 removed its localhost HTTPS listener, the remaining HTTP listener answers 401 without a CSRF token, and `agy` keeps its OAuth token in the Keychain, so `~/.gemini` had no token file either | Add the public command `agy usage --json` as the second source ([ADR 0002](adr/0002-antigravity-usage-command.md)). A fake `agy` script covers the version and sign-in checks, the time left for OAuth, the failure reasons, and how the executable is found |
-| Show Codex usage for a ChatGPT Free or Go account | Every window longer than 8 hours was treated as weekly. Free and Go return only a 30-day window (`limit_window_seconds` 2592000) as `primary_window` ([Free example](https://github.com/Adolanium/hermes-resetwatch/issues/69), [Go example](https://github.com/ipangdz/claudexbar/issues/2)), so it was labeled `1w` and its reset color followed the weekly thresholds | Derive the kind from the window length. Test the example payload and both sides of each boundary; the payload test fails on the previous code |
-| Pass a missing or malformed file to `--tui --input <PATH>` | The error had no path, so it did not say which file could not be read. `--statusline`, which reads the same file, names it | Share the loading function with `--statusline` and include the path. Test both a missing and a malformed file |
-| Chrome's `Local State` contains malformed JSON | Read errors included the path, but parse errors did not | Include the path in parse errors too. The extended test fails on the previous code |
+| Fetch Antigravity usage with `agy` 1.5.32 or later | The row failed with `no ~/.gemini Antigravity token found` while `agy` 1.6.4 was running. `agy` 1.5.32 removed its localhost HTTPS listener, the remaining HTTP listener answers 401 without a CSRF token, and `agy` keeps its OAuth token in the Keychain, so `~/.gemini` had no token file either | Add the public command `agy usage --json` as the second source ([ADR 0002](adr/0002-antigravity-usage-command.md)). When it fails, show the reason `agy` wrote to stderr. Setting `token_path` turns `agy` off, so results cached before and after setting it are not shared, and results saved by older versions are not reused. A fake `agy` script covers the version and sign-in checks, the time left for OAuth, the failure reasons, and how the executable is found |
+| Show Codex usage for a ChatGPT Free or Go account | Every window longer than 8 hours was treated as weekly. Free and Go return only a 30-day window (`limit_window_seconds` 2592000) as `primary_window` ([Free example](https://github.com/Adolanium/hermes-resetwatch/issues/69), [Go example](https://github.com/ipangdz/claudexbar/issues/2)), so it was labeled `1w` and its reset color followed the weekly thresholds | Derive the kind from the window length. Results that older versions saved in the shared cache do not record the length and cannot be corrected after reading, so a new cache key makes them be fetched again. Test the example payload and both sides of each boundary; the payload test fails on the previous code |
+| Pass a missing or malformed file to `--tui --input <PATH>` | The error had no path, so it did not say which file could not be read. `--statusline`, which reads the same file, names it | Share the loading function with `--statusline` and include the path. When an open TUI refreshes, its one-line header is cut off at the right, so the cause comes before the path. Test both a missing and a malformed file |
+| Chrome's `Local State` contains malformed JSON or no profile list (`profile.info_cache`) | Read errors included the path, but these two errors did not | Include the path in both. The extended test fails on the previous code |
 
 ### Refactoring
 
@@ -23,7 +23,7 @@ astro-sight counted 854 functions with an average cyclomatic complexity of 1.99 
 
 ### Added tests
 
-The suite grew from 356 to 386 tests. Besides the regression tests above, the new ones cover:
+The suite grew from 356 to 387 tests. Besides the regression tests above, the new ones cover:
 
 - Grok's token refresh (the rotated refresh token, the new expiry, and when a new login is requested) and the search for a refusal at the end of the CLI log
 - both shapes of the Antigravity token file, and the error for a missing field
@@ -32,7 +32,7 @@ The suite grew from 356 to 386 tests. Besides the regression tests above, the ne
 - TUI keys and scroll limits
 - `--debug`, the config file under `XDG_CONFIG_HOME`, a machine without Chrome, and `--tui` without a terminal
 
-Eighteen deliberate mistakes in the code each made a test fail.
+Each of 28 deliberate mistakes in the code made a test fail.
 
 ### Dependencies
 
@@ -40,22 +40,31 @@ Eighteen deliberate mistakes in the code each made a test fail.
 
 `cargo audit` went from seven vulnerabilities and 15 warnings to no vulnerabilities and one warning. The resolved vulnerabilities were in serde_json, url, zstd and zstd-safe. The remaining warning reports that chrono is unmaintained (RUSTSEC-2026-0543); choosing a replacement was outside this review.
 
+### Suggestions not adopted
+
+codex also reviewed the changes. Findings whose evidence could be confirmed are part of the fixes and tests above. These were not adopted:
+
+- Terminate the processes `agy` starts together with it when it times out. For `usage --json`, the official `agy` 1.6.4 started only short-lived `scutil` and `security` processes, and nothing was left behind when it was killed partway through. Terminating them together needs a separate process group, which would keep Ctrl-C in the terminal from reaching `agy`
+- Give each candidate its own time limit for the version check. No `agy` that hangs on `--version` has been observed, and a short limit could skip a genuine `agy` on a slow machine
+- Discard a `remaining_fraction` outside 0–1. The value is clamped today, so a remainder that went negative through overuse shows as 100% used, which matches the actual state
+- Also check `status` and `command.name` in the output of `agy usage --json`. Output without quota data is already treated as a failure, and no case that displays a wrong window has been found
+
 ### Unconfirmed observations
 
 - If both Codex windows are longer than 8 hours, the later one overwrites the earlier one. No such response has been observed
 - A yearly Codex window would be labeled `1m`, because no kind matches it. No such response has been observed
 - The localhost quota server may omit `remainingFraction` when nothing remains, in which case the window is not displayed. `agy usage --json` reports an explicit 0
 - If `--init-config` fails partway through writing, an incomplete config file may remain. This was not reproduced
-- `agy login --status` may succeed even though the saved sign-in has expired, and `agy usage` may then try to sign in again. Testing this requires revoking a real sign-in, so it was not tested
+- `agy login --status` may succeed even though the saved sign-in has expired, and `agy usage` may then try to sign in again. Without any sign-in, `agy usage --json` exited with status 1 and did not start one. The expired state cannot be created without revoking a real sign-in, so it was not tested
 - With `[antigravity].token_path` set, a running Antigravity.app or `agy` up to 1.5.31 still answers first and may be signed in to a different account. The order has always been this way and may be intentional, so it is unchanged
 
 ### Validation
 
-`make ci` passed, including rustfmt, clippy with `-D warnings`, 361 unit tests, and 25 CLI tests. `cargo check --all-targets` also passed with Rust 1.99.1, matching `rust-version` in `Cargo.toml`. wreq still uses system-configuration 0.7.0.
+`make ci` passed, including rustfmt, clippy with `-D warnings`, 362 unit tests, and 25 CLI tests. `cargo check --all-targets` also passed with Rust 1.99.1, matching `rust-version` in `Cargo.toml`. wreq still uses system-configuration 0.7.0.
 
 A real `--json --refresh` run fetched two Claude and two Codex accounts. Antigravity was checked with `--only antigravity`: the percentage and reset time matched the output of `agy usage`, and the fetch took 7 to 9 seconds. Grok could not be fetched because its CLI was signed out. ChatGPT Free / Go accounts and PixelLab were not tested against live endpoints in this review.
 
-In a pseudo terminal, the TUI exited with status 0 and restored the screen on `q`, Esc, and Ctrl-C.
+In a pseudo terminal, the TUI exited with status 0 and restored the screen on `q`, Esc, and Ctrl-C. After the `--input` file was deleted while the TUI was open, the 80-column header showed the cause at the next refresh, 60 seconds later.
 
 ## 2026-10-19 review
 
