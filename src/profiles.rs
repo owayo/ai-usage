@@ -21,15 +21,15 @@ pub struct Profile {
 /// Chrome の `Local State` を読み、on-disk profile directory と表示名を対応付ける。
 /// 両者は意図的に異なることがあるため、この file を正とする。
 pub fn discover(root: &Path) -> Result<Vec<Profile>> {
-    let local_state = root.join("Local State");
-    let data = std::fs::read_to_string(&local_state)
-        .with_context(|| format!("reading {}", local_state.display()))?;
-    let local_state: serde_json::Value = serde_json::from_str(&data)
-        .with_context(|| format!("parsing {}", local_state.display()))?;
+    let path = root.join("Local State");
+    let data =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let local_state: serde_json::Value =
+        serde_json::from_str(&data).with_context(|| format!("parsing {}", path.display()))?;
     let cache = local_state
         .pointer("/profile/info_cache")
         .and_then(|v| v.as_object())
-        .context("Local State has no profile.info_cache")?;
+        .with_context(|| format!("no profile.info_cache object in {}", path.display()))?;
 
     let mut profiles: Vec<Profile> = cache
         .iter()
@@ -127,14 +127,13 @@ mod tests {
         assert!(err.contains(&path), "path が message に無い: {err}");
         assert!(err.contains("line 1 column"), "原因が伝わらない: {err}");
 
-        // JSON ではあるが profile.info_cache が無い。
-        std::fs::write(root.join("Local State"), r#"{"profile":{}}"#).unwrap();
-        let err = discover(&root).unwrap_err().to_string();
-        assert!(err.contains("info_cache"), "原因が伝わらない: {err}");
-
-        // info_cache が object でない(配列)場合も同じ経路で弾く。
-        std::fs::write(root.join("Local State"), r#"{"profile":{"info_cache":[]}}"#).unwrap();
-        assert!(discover(&root).is_err());
+        // JSON ではあるが、profile.info_cache が無いか、object でない(配列)。
+        for state in [r#"{"profile":{}}"#, r#"{"profile":{"info_cache":[]}}"#] {
+            std::fs::write(root.join("Local State"), state).unwrap();
+            let err = discover(&root).unwrap_err().to_string();
+            assert!(err.contains(&path), "path が message に無い: {err}");
+            assert!(err.contains("info_cache"), "原因が伝わらない: {err}");
+        }
 
         std::fs::remove_dir_all(root).unwrap();
     }
