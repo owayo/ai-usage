@@ -260,6 +260,165 @@ fn closed_stdout_pipe_ends_quietly_instead_of_panicking() {
 }
 
 #[test]
+fn debug_explains_the_active_account_on_stderr_without_touching_stdout() {
+    // 優先順は `--active-email`、設定、`.claude.json`。使われた 1 つの出どころを記録する。
+    let cache = CacheDir::new();
+    let report = cache.0.join("report.json");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    value["accounts"][0]["email"] = "claude-json@example.com".into();
+    std::fs::write(&report, value.to_string()).unwrap();
+    std::fs::write(
+        cache.0.join(".claude.json"),
+        r#"{"oauthAccount":{"emailAddress":"claude-json@example.com"}}"#,
+    )
+    .unwrap();
+
+    for (args, config, source, matched) in [
+        (&["--debug"][..], "", "claude_config", true),
+        (
+            &["--debug"],
+            "active_email = \"config@example.com\"\n",
+            "config",
+            false,
+        ),
+        (
+            &["--debug", "--active-email", "flag@example.com"],
+            "active_email = \"config@example.com\"\n",
+            "active_email_flag",
+            false,
+        ),
+        (
+            &["--debug", "--active-profile", "Work"],
+            "active_email = \"config@example.com\"\n",
+            "active_profile_flag",
+            true,
+        ),
+    ] {
+        std::fs::write(cache.0.join("config.toml"), config).unwrap();
+        let quiet: Vec<_> = args
+            .iter()
+            .copied()
+            .filter(|arg| *arg != "--debug")
+            .collect();
+        let output = cache.run(args);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            cache.render(&quiet)
+        );
+        let events: Vec<serde_json::Value> = String::from_utf8(output.stderr)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert_eq!(events[0]["event"], "active");
+        assert_eq!(events[0]["source"], source);
+        let claude = &events[1];
+        assert_eq!(claude["event"], "row_match");
+        assert_eq!(claude["provider"], "Claude");
+        assert_eq!(claude["matched"], matched, "{source}: {claude}");
+        // provider を指定しない限り、Claude 以外の行は対象にならない。
+        assert!(events[2..].iter().all(|event| event["matched"] == false));
+    }
+}
+
+#[test]
+fn default_config_path_prefers_a_non_empty_xdg_config_home() {
+    let cache = CacheDir::new();
+    let xdg = cache.0.join("xdg");
+    // 除外するプロバイダを変えておき、どちらの設定が読まれたかを出力で見分ける。
+    for (dir, provider) in [(cache.0.join(".config"), "codex"), (xdg.clone(), "grok")] {
+        std::fs::create_dir_all(dir.join("ai-usage")).unwrap();
+        std::fs::write(
+            dir.join("ai-usage/config.toml"),
+            format!("[providers]\nexclude = [\"{provider}\"]\n"),
+        )
+        .unwrap();
+    }
+    let xdg = xdg.to_str().unwrap();
+    for (value, excluded) in [(None, "Codex"), (Some(""), "Codex"), (Some(xdg), "Grok")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ai-usage"));
+        command
+            .args(["--statusline", "--no-color", "--input"])
+            .arg(cache.0.join("report.json"))
+            .env("HOME", &cache.0)
+            .env("CLAUDE_CONFIG_DIR", &cache.0)
+            .env_remove("XDG_CONFIG_HOME");
+        if let Some(value) = value {
+            command.env("XDG_CONFIG_HOME", value);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        for provider in ["Claude", "Codex", "Grok"] {
+            assert_eq!(
+                text.contains(provider),
+                provider != excluded,
+                "XDG_CONFIG_HOME={value:?}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_missing_chrome_fails_only_the_modes_that_need_it() {
+    let cache = CacheDir::new();
+    let config = cache.0.join("config.toml");
+    // Antigravity と Grok を外し、実行環境の認証情報や通信に左右されないようにする。
+    std::fs::write(
+        &config,
+        "[providers]\nexclude = [\"antigravity\", \"grok\"]\n",
+    )
+    .unwrap();
+    let run = |mode: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ai-usage"))
+            .args([mode, "--config"])
+            .arg(&config)
+            .env("HOME", &cache.0)
+            .env("AI_USAGE_CACHE_DIR", cache.0.join("cache"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let local_state = cache
+        .0
+        .join("Library/Application Support/Google/Chrome/Local State");
+    let local_state = local_state.to_str().unwrap();
+    for mode in ["--list-profiles", "--init-config"] {
+        let stderr = run(mode);
+        assert!(stderr.contains(local_state), "{mode}: {stderr}");
+        assert!(!stderr.contains("skipping"), "{mode}: {stderr}");
+    }
+    // 通常の実行は Chrome を飛ばして続け、ほかに対象が無いことを最後に伝える。
+    let stderr = run("--json");
+    assert!(
+        stderr.contains("skipping Chrome profiles") && stderr.contains(local_state),
+        "{stderr}"
+    );
+    assert!(stderr.contains("No signed-in"), "{stderr}");
+}
+
+#[test]
+fn tui_without_a_terminal_points_to_json() {
+    let cache = CacheDir::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_ai-usage"))
+        .arg("--tui")
+        .env("HOME", &cache.0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    // 画面の制御文字を、パイプの先へ流さない。
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("interactive terminal"), "{stderr}");
+    assert!(stderr.contains("--json"), "{stderr}");
+}
+
+#[test]
 fn init_config_uses_explicit_path_and_never_overwrites_it() {
     let fixture = CacheDir::new();
     let chrome = fixture.0.join("Library/Application Support/Google/Chrome");

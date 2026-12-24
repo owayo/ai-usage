@@ -524,6 +524,7 @@ async fn refresh(client: &Client, auth: &Auth) -> Result<Auth> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{TempDir, http_client, serve};
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::json;
@@ -615,6 +616,38 @@ mod tests {
     }
 
     #[test]
+    fn limit_observation_is_read_from_the_end_of_the_log() {
+        let now = DateTime::parse_from_rfc3339("2026-10-10T09:14:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let rejection = json!({
+            "ts": "2026-10-10T09:12:00Z",
+            "msg": "shell.turn.inference_failed",
+            "ctx": {
+                "kind": "rate_limited",
+                "message": "subscription:free-usage-exhausted: You've used all the included free usage for model grok-4.7 for now. Usage resets over a rolling 24-hour window — tokens (actual/limit): 621436/600000."
+            }
+        });
+        // 3 バイト文字で 1 MiB を超える行。末尾の読み取りは、文字と行の途中から始まる。
+        let long_line = "あ".repeat(400_000);
+        for (log, found) in [
+            // 全体を読めるときは、先頭の行も捨てない。
+            (format!("{rejection}\n"), true),
+            (format!("{long_line}\n{rejection}\n"), true),
+            // 末尾 1 MiB より前の記録は読まない。
+            (format!("{rejection}\n{long_line}\n"), false),
+            (String::new(), false),
+        ] {
+            let dir = TempDir::new();
+            let auth = dir.write("auth.json", "{}");
+            assert!(read_limit_observation(&auth, now).is_none(), "ログが無い");
+            dir.write("logs/unified.jsonl", &log);
+            let model = read_limit_observation(&auth, now).map(|observation| observation.model);
+            assert_eq!(model.as_deref(), found.then_some("grok-4.7"));
+        }
+    }
+
+    #[test]
     fn unrelated_errors_do_not_claim_a_free_usage_limit() {
         let now = DateTime::parse_from_rfc3339("2026-10-10T09:14:00Z")
             .unwrap()
@@ -669,7 +702,7 @@ mod tests {
     #[test]
     fn build_usage_pulls_email_and_long_from_billing() {
         let user = json!({
-            "email": "yohei@example.com",
+            "email": "you@example.com",
             "subscriptionTier": "SuperGrok",
             "hasGrokCodeAccess": true,
         });
@@ -678,7 +711,7 @@ mod tests {
             "currentPeriod": {"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-08-01T00:00:00+00:00"},
         }});
         let u = build_usage(&user, Some(&billing));
-        assert_eq!(u.email.as_deref(), Some("yohei@example.com"));
+        assert_eq!(u.email.as_deref(), Some("you@example.com"));
         assert_eq!(u.plan.as_deref(), Some("SuperGrok"));
         assert!(u.short.is_none());
         let w = u.long.as_ref().unwrap();
@@ -911,6 +944,79 @@ mod tests {
         // access token だけあっても、refresh 経路が張れないので拒否する。
         let doc = json!({"key": "only-access", "oidc_client_id": "cid"});
         assert!(parse_auth_document(&doc.to_string()).is_err());
+    }
+
+    fn expired_auth(token_url: String) -> Auth {
+        Auth {
+            access: "old-access".to_string(),
+            refresh: "old-refresh".to_string(),
+            expiry: 1,
+            token_url,
+            client_id: "cid".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_follows_token_rotation_and_finds_the_new_expiry() {
+        let exp = Utc::now().timestamp() + 7200;
+        let jwt = make_jwt(&json!({ "exp": exp }));
+        let (base, requests) = serve(vec![
+            (
+                200,
+                json!({"access_token": "a1", "refresh_token": "r1", "expires_in": 3600})
+                    .to_string(),
+            ),
+            (200, json!({ "access_token": jwt }).to_string()),
+            (200, json!({"access_token": "opaque"}).to_string()),
+        ]);
+        let client = http_client();
+        let auth = expired_auth(format!("{base}/oauth2/token"));
+
+        let before = Utc::now().timestamp();
+        let rotated = refresh(&client, &auth).await.unwrap();
+        assert_eq!(rotated.access, "a1");
+        assert_eq!(rotated.refresh, "r1");
+        assert!((before + 3600..=Utc::now().timestamp() + 3600).contains(&rotated.expiry));
+        assert_eq!(rotated.token_url, auth.token_url);
+        assert_eq!(rotated.client_id, "cid");
+        let sent = requests.recv().unwrap();
+        assert!(sent.starts_with("POST /oauth2/token "), "{sent}");
+        assert!(
+            sent.ends_with("client_id=cid&grant_type=refresh_token&refresh_token=old-refresh"),
+            "{sent}"
+        );
+
+        // 更新用のトークンを返さない応答は「据え置き」。期限は JWT の `exp` から補う。
+        let kept = refresh(&client, &auth).await.unwrap();
+        assert_eq!(kept.refresh, "old-refresh");
+        assert_eq!(kept.expiry, exp);
+        // どこにも期限が無ければ、有効と推測せず期限切れとして扱う。
+        let unknown = refresh(&client, &auth).await.unwrap();
+        assert_eq!(unknown.expires_in(), 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_failures_ask_for_a_new_login_only_when_the_token_was_rejected() {
+        let (base, _requests) = serve(vec![
+            (401, r#"{"error":"invalid_grant"}"#),
+            (400, r#"{"error":"e","error_description":"unknown token"}"#),
+            (503, "maintenance"),
+            (200, r#"{"token_type":"Bearer"}"#),
+        ]);
+        let client = http_client();
+        let auth = expired_auth(format!("{base}/oauth2/token"));
+        for (expected, login, retryable) in [
+            ("HTTP 401): invalid_grant", true, false),
+            ("HTTP 400): unknown token", false, false),
+            ("HTTP 503", false, true),
+            ("no access_token", false, false),
+        ] {
+            let error = refresh(&client, &auth).await.err().unwrap();
+            let text = error.to_string();
+            assert!(text.contains(expected), "{text}");
+            assert_eq!(text.contains("grok login"), login, "{text}");
+            assert_eq!(crate::http::is_retryable(&error), retryable, "{text}");
+        }
     }
 
     #[test]

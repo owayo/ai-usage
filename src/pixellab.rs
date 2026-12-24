@@ -472,6 +472,21 @@ mod tests {
     }
 
     #[test]
+    fn parse_session_reads_a_plain_json_object() {
+        // `base64-` の付かない object 形式。配列と同じく URL エンコードされることがある。
+        for value in [
+            r#"{"access_token":"AAA","refresh_token":"BBB"}"#,
+            "%7B%22access_token%22%3A%22AAA%22%2C%22refresh_token%22%3A%22BBB%22%7D",
+        ] {
+            let mut cookies = HashMap::new();
+            put(&mut cookies, SESSION_COOKIE, value);
+            let session = parse_session(&cookies).unwrap();
+            assert_eq!(session.access, "AAA");
+            assert_eq!(session.refresh, "BBB");
+        }
+    }
+
+    #[test]
     fn parse_session_errors_without_cookie() {
         let c = HashMap::new();
         assert!(parse_session(&c).is_err());
@@ -494,8 +509,8 @@ mod tests {
 
     #[test]
     fn jwt_email_reads_email_claim() {
-        let jwt = short_lived_jwt("yohei@example.com", 600);
-        assert_eq!(jwt_email(&jwt).as_deref(), Some("yohei@example.com"));
+        let jwt = short_lived_jwt("you@example.com", 600);
+        assert_eq!(jwt_email(&jwt).as_deref(), Some("you@example.com"));
         // 空 email は None。
         let no_email = make_jwt(&json!({ "email": "" }));
         assert_eq!(jwt_email(&no_email), None);
@@ -505,7 +520,7 @@ mod tests {
 
     #[test]
     fn build_usage_maps_monthly_generation_to_long_slot() {
-        let jwt = short_lived_jwt("yohei@example.com", 600);
+        let jwt = short_lived_jwt("you@example.com", 600);
         let account = json!({
             "imageAmount": 2000.0,
             "imageGenerated": 919.0,
@@ -519,7 +534,7 @@ mod tests {
             "status": true,
         });
         let u = build_usage(&jwt, &account, Some(&sub)).unwrap();
-        assert_eq!(u.email.as_deref(), Some("yohei@example.com"));
+        assert_eq!(u.email.as_deref(), Some("you@example.com"));
         assert_eq!(u.plan.as_deref(), Some("Tier 1: Pixel Apprentice"));
         assert!(u.short.is_none());
         let w = u.long.as_ref().unwrap();

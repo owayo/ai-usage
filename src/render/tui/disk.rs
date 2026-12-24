@@ -252,6 +252,22 @@ mod tests {
 
     const GB: u64 = 1_000_000_000;
 
+    #[test]
+    fn age_switches_units_at_exact_boundaries() {
+        for (seconds, expected) in [
+            (0, "<1m"),
+            (59, "<1m"),
+            (60, "1m"),
+            (3_599, "59m"),
+            (3_600, "1h"),
+            (86_399, "23h"),
+            (86_400, "1d"),
+            (200_000, "2d"),
+        ] {
+            assert_eq!(age(Duration::from_secs(seconds)), expected, "{seconds}");
+        }
+    }
+
     /// 実機の起動ディスクで測った値。Finder 基準で 86% 使用、57.7GB がパージ可能。
     fn startup() -> Volume {
         Volume::new(
