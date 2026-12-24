@@ -21,23 +21,41 @@ For browser-backed profiles and CLI OAuth providers, `ai-usage`:
    The same request adds `?cedar_ember=1` to read manual reset grants
    (`cedar_ember.grants[]` with `resets_left`, the windows they `clears`, whether they take this
    week's Fable usage out of the weekly limit (`gives_back_weekly`), `ends_at`, and `paused`).
+   Claude Fable's own weekly window comes from the `limits[]` entry whose `kind` is
+   `weekly_scoped`, whose `scope.model.display_name` is `Fable`, and whose `scope.surface` is
+   `null` or missing. Responses without that entry fall back to `seven_day_overage_included`.
 3. **Codex** — uses the `__Secure-next-auth.session-token` cookie to exchange for a Bearer
    token via `chatgpt.com/api/auth/session`, then calls `chatgpt.com/backend-api/wham/usage`
-   → `rate_limit.primary_window` / `secondary_window`. Manual reset counts come from
+   → `rate_limit.primary_window` / `secondary_window`. The badge follows
+   `limit_window_seconds`, not the position: up to 8 hours is `5h`, up to 2 days `1d`, up to
+   14 days `1w`, and anything longer `1m`. ChatGPT Free and Go return a single 30-day window
+   as `primary_window`, so they show `1m`. Manual reset counts come from
    `wham/rate-limit-reset-credits` (`available_count` and `credits[]`), fetched concurrently
    with a five-second limit; if that side request fails, the usage row stays and the count reads `?`.
-4. **Antigravity** — reads the OAuth token from `~/.gemini` (refreshing as needed). When
-   Antigravity.app or `agy` is running, it prefers the localhost quota server for the richer
-   per-group payload. App/IDE processes are authenticated with the `--csrf_token` value from
-   their process arguments; `agy` exposes a tokenless local endpoint. If neither local path is
-   usable, it falls back to Google's `cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`.
-   Both nested and flat `remainingFraction` quota shapes are handled when choosing the most
-   constrained bucket for display; buckets without a numeric value are skipped. Local grouped
-   quotas are labeled `1w` / `5h` from their
-   actual window, while the OAuth fallback's daily quota is labeled `1d`.
-   Process and listening-port discovery runs asynchronously: each `ps` / `lsof` command
-   has a one-second timeout and is terminated on timeout or cancellation. The entire local
-   path, including discovery, is capped at five seconds to leave time for the OAuth fallback.
+4. **Antigravity** — tries three sources in order and uses the first one that answers. The
+   first two return one row per model group, and stop after 15 seconds in total so that the
+   third still has time to run.
+   1. **The localhost quota server** of a running Antigravity.app, IDE, or `agy`. App/IDE
+      processes are authenticated with the `--csrf_token` value from their process arguments.
+      `agy` up to 1.5.31 exposes a tokenless endpoint; later versions require a CSRF token
+      that `ai-usage` does not look for. Process and listening-port discovery runs
+      asynchronously: each `ps` / `lsof` command has a one-second timeout and is terminated on
+      timeout or cancellation. This source, including discovery, is capped at five seconds.
+   2. **`agy usage --json`**, for `agy` 1.5.28 or later found on `PATH` or in `~/.local/bin`.
+      Older versions and other commands with the same name, such as the IDE's launcher, are
+      skipped. `agy login --status` runs first, so a signed-out `agy` is never asked for usage.
+      `agy` reads its own credentials, does not have to be running, and is started in `/` so
+      that it does not pick up the current project. Setting `[antigravity].token_path` turns
+      this source off, because `agy` may be signed in to a different account.
+   3. **Google's `cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`**, with the OAuth
+      token from `~/.gemini` or `[antigravity].token_path` (refreshed as needed). If this fails
+      as well, the row shows why `agy` failed, or the OAuth error when no usable `agy` was found.
+
+   When several buckets in a group share a window, the most constrained one is displayed. The
+   OAuth response has no groups, so it becomes a single row for its most constrained bucket.
+   Both nested and flat `remainingFraction` shapes are read, and buckets without a numeric
+   value are skipped. Grouped quotas are labeled `1w` / `5h` from their actual window, while
+   the OAuth fallback's daily quota is labeled `1d`.
    Token refresh requires Antigravity's OAuth client, discovered from Antigravity.app or
    supplied through `ANTIGRAVITY_OAUTH_CLIENT_ID` and `ANTIGRAVITY_OAUTH_CLIENT_SECRET`.
    An expired token file alone is insufficient when neither source is available.

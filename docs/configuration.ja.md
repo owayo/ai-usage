@@ -71,7 +71,7 @@ disk_mounts = ["/Volumes/Archive"]  # 起動ディスクの後に表示するロ
 | `profiles[].providers` | Chrome プロファイルで表示するプロバイダのサブセット | Claude / Codex / PixelLab |
 | `[antigravity].enabled` | 検出時に Antigravity 行を表示 | `true` |
 | `[antigravity].label` | Antigravity 行のラベル | `antigravity` |
-| `[antigravity].token_path` | 非既定の OAuth トークンパス | `~/.gemini/…` |
+| `[antigravity].token_path` | 非既定の OAuth トークンパス。指定すると `agy` コマンドは使わない | `~/.gemini/…` |
 | `[grok].enabled` | 検出時に Grok 行を表示 | `true` |
 | `[grok].label` | Grok 行のラベル | `grok` |
 | `[grok].auth_path` | 非既定の `auth.json` パス | `~/.grok/auth.json` |

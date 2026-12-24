@@ -2,6 +2,61 @@
 
 Each section records a dependency update and code review. Changes address reproduced defects or behavior demonstrably incorrect from the code; suspected issues without that evidence are listed as unconfirmed observations and left unchanged.
 
+## 2026-12-25 review
+
+### Confirmed defects
+
+| Reproduction | Evidence | Fix and regression coverage |
+|---|---|---|
+| Fetch Antigravity usage with `agy` 1.5.32 or later | The row failed with `no ~/.gemini Antigravity token found` while `agy` 1.6.4 was running. `agy` 1.5.32 removed its localhost HTTPS listener, the remaining HTTP listener answers 401 without a CSRF token, and `agy` keeps its OAuth token in the Keychain, so `~/.gemini` had no token file either | Add the public command `agy usage --json` as the second source ([ADR 0002](adr/0002-antigravity-usage-command.md)). A fake `agy` script covers the version and sign-in checks, the time left for OAuth, the failure reasons, and how the executable is found |
+| Show Codex usage for a ChatGPT Free or Go account | Every window longer than 8 hours was treated as weekly. Free and Go return only a 30-day window (`limit_window_seconds` 2592000) as `primary_window` ([Free example](https://github.com/Adolanium/hermes-resetwatch/issues/69), [Go example](https://github.com/ipangdz/claudexbar/issues/2)), so it was labeled `1w` and its reset color followed the weekly thresholds | Derive the kind from the window length. Test the example payload and both sides of each boundary; the payload test fails on the previous code |
+| Pass a missing or malformed file to `--tui --input <PATH>` | The error had no path, so it did not say which file could not be read. `--statusline`, which reads the same file, names it | Share the loading function with `--statusline` and include the path. Test both a missing and a malformed file |
+| Chrome's `Local State` contains malformed JSON | Read errors included the path, but parse errors did not | Include the path in parse errors too. The extended test fails on the previous code |
+
+### Refactoring
+
+astro-sight counted 854 functions with an average cyclomatic complexity of 1.99 and a maximum of 21. The module structure stays as it is; the changes remove duplication and make terminal-only code testable.
+
+- `lib.rs`: starting the TUI, starting a fetch, and deciding whether every provider is excluded each live in one place. The retry delays are a parameter, so tests do not wait
+- `render/tui.rs`: key handling moved to `App::handle_key` and can be tested without a terminal
+- `test_support.rs`: holds the temporary directory and HTTP server used by the unit tests
+
+### Added tests
+
+The suite grew from 356 to 386 tests. Besides the regression tests above, the new ones cover:
+
+- Grok's token refresh (the rotated refresh token, the new expiry, and when a new login is requested) and the search for a refusal at the end of the CLI log
+- both shapes of the Antigravity token file, and the error for a missing field
+- retry classification when a response body is cut off
+- the number of retries, ending early when every provider is excluded, and skipping a broken cookie store
+- TUI keys and scroll limits
+- `--debug`, the config file under `XDG_CONFIG_HOME`, a machine without Chrome, and `--tui` without a terminal
+
+Eighteen deliberate mistakes in the code each made a test fail.
+
+### Dependencies
+
+`depup --install --include-pinned` and `--refresh-lock` updated ten direct dependencies, including rusqlite 0.44.0, toml 1.2.3 and wreq 0.16.5, along with the transitive ones. mise now uses Rust 1.100.1 and CMake 4.5.1. The changes in rusqlite, toml and wreq were reviewed and needed no code changes. depup rolled back 26 transitive updates that were less than 14 days old.
+
+`cargo audit` went from seven vulnerabilities and 15 warnings to no vulnerabilities and one warning. The resolved vulnerabilities were in serde_json, url, zstd and zstd-safe. The remaining warning reports that chrono is unmaintained (RUSTSEC-2026-0543); choosing a replacement was outside this review.
+
+### Unconfirmed observations
+
+- If both Codex windows are longer than 8 hours, the later one overwrites the earlier one. No such response has been observed
+- A yearly Codex window would be labeled `1m`, because no kind matches it. No such response has been observed
+- The localhost quota server may omit `remainingFraction` when nothing remains, in which case the window is not displayed. `agy usage --json` reports an explicit 0
+- If `--init-config` fails partway through writing, an incomplete config file may remain. This was not reproduced
+- `agy login --status` may succeed even though the saved sign-in has expired, and `agy usage` may then try to sign in again. Testing this requires revoking a real sign-in, so it was not tested
+- With `[antigravity].token_path` set, a running Antigravity.app or `agy` up to 1.5.31 still answers first and may be signed in to a different account. The order has always been this way and may be intentional, so it is unchanged
+
+### Validation
+
+`make ci` passed, including rustfmt, clippy with `-D warnings`, 361 unit tests, and 25 CLI tests. `cargo check --all-targets` also passed with Rust 1.99.1, matching `rust-version` in `Cargo.toml`. wreq still uses system-configuration 0.7.0.
+
+A real `--json --refresh` run fetched two Claude and two Codex accounts. Antigravity was checked with `--only antigravity`: the percentage and reset time matched the output of `agy usage`, and the fetch took 7 to 9 seconds. Grok could not be fetched because its CLI was signed out. ChatGPT Free / Go accounts and PixelLab were not tested against live endpoints in this review.
+
+In a pseudo terminal, the TUI exited with status 0 and restored the screen on `q`, Esc, and Ctrl-C.
+
 ## 2026-10-19 review
 
 ### Confirmed defects

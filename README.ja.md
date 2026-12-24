@@ -37,7 +37,7 @@
 
 - **マルチアカウント**: サインイン済みの全 Chrome プロファイルを一覧表示。ログインし直し不要。表示名はプロバイダのメール、Chrome プロファイルのメール、プロファイル名の順に解決し、空値や `@` の欠落・重複を含む不正なメールは読み飛ばす
 - **マルチプロバイダ**: Claude (`claude.ai`) / Codex (`chatgpt.com`) / Antigravity (Google `agy` CLI・IDE) / PixelLab (`pixellab.ai`) / Grok (xAI `grok` CLI) を同一ビューに集約
-- **型付き利用枠**: 各 quota が 5 時間・日次・週次・月次の実周期を保持し、取得できた利用率とリセット残時間を表示。利用率が返らない枠は、0% に見える空のバーではなく `usage unknown` と表示。行内バッジ (`5h` / `1d` / `1w` / `1m`) は quota 自身の周期から決定。利用枠が1つだけの行は 2 つのスロットを 1 本の横長バーに統合。周期情報がない旧キャッシュでも、プロバイダーに応じたラベルとリセット警告色を維持
+- **型付き利用枠**: 各 quota が 5 時間・日次・週次・月次の実周期を保持し、取得できた利用率とリセット残時間を表示。利用率が返らない枠は、0% に見える空のバーではなく `usage unknown` と表示。行内バッジ (`5h` / `1d` / `1w` / `1m`) は quota 自身の周期から決定。ChatGPT の Free と Go は、Codex の枠が30日の1つだけなので `1m` と表示。利用枠が1つだけの行は 2 つのスロットを 1 本の横長バーに統合。周期情報がない旧キャッシュでも、プロバイダーに応じたラベルとリセット警告色を維持
 - **Claude Fable** の週間使用率とリセットまでの残り時間を、テーブルと TUI で確認できます。Claude が Fable 枠を返すアカウントが対象です。statusline に表示するには `--statusline-fable` を付けます。`--json` ではアカウント内の `fable` に出力します。
 - **手動リセット**: Claude と Codex の行に、週間枠を回復する手動リセットの残回数と付与分ごとの有効期限を表示。テーブルと TUI は期限ごとの内訳を、statusline は合計と直近の期限を示す。完全リセットと週間枠だけのリセットは種類名を付けずに1つの回数にまとめるため、同じ付与はどのアカウントでも同じ表記になる。Fable・5時間枠だけ・その他のリセットは表示せず、`--json` にだけ残す。statusline と TUI では、残り7日未満の期限を赤で表示。週間枠を回復するリセットが1回も残っていない行には何も出さない。取得できなかった回数は `?` と表示し、期限切れの付与分は古いキャッシュを描画するときも除外
 - **Cloudflare 対応**: [`wreq`](https://crates.io/crates/wreq) が Chrome の TLS/HTTP2 フィンガープリントをエミュレートし、`cf_clearance` を再送
@@ -54,7 +54,7 @@
 - **OS**: Apple Silicon 搭載の Mac で動作します。
 - **ブラウザ**: ブラウザ認証プロバイダ用の Google Chrome (Claude / Codex / PixelLab にサインイン済み)。下記の OAuth 認証プロバイダのみを使う場合は Chrome は不要 — 見つからない場合はその旨を stderr に出し、残りのプロバイダを表示する
 - **ソースからのビルド**: [`wreq`](https://crates.io/crates/wreq) の BoringSSL のビルドには Rust と CMake が必要。`make setup` が `mise.toml` の固定版を導入します。直接 `cargo install` する場合は CMake を `PATH` に用意してください (例: `brew install cmake`)
-- **任意**: Antigravity 使用量には Antigravity.app、`agy` CLI、または `~/.gemini` の OAuth トークンが必要。トークン更新にはアプリの OAuth クライアント情報、または [動作の仕組み](docs/architecture.ja.md) に記載した環境変数も必要
+- **任意**: Antigravity 使用量には Antigravity.app、`agy` CLI (1.5.28 以降を推奨)、または `~/.gemini` の OAuth トークンが必要。トークン更新にはアプリの OAuth クライアント情報、または [動作の仕組み](docs/architecture.ja.md) に記載した環境変数も必要
 - **任意**: Grok 使用量には `grok` CLI にサインイン済み (`~/.grok/auth.json`) が必要
 
 ## インストール
@@ -252,7 +252,7 @@ flowchart LR
     D --> E[テーブル / JSON 描画]
 ```
 
-ブラウザ認証のプロファイルでは、macOS Keychain の **Chrome Safe Storage** キーで Chrome の Cookie を復号し、各プロバイダの使用量エンドポイントを呼びます。Antigravity と Grok は CLI の OAuth 情報を使います。`claude.ai` と `chatgpt.com` は Cloudflare の背後にあるため、HTTP クライアント ([`wreq`](https://crates.io/crates/wreq)) が Chrome の TLS/HTTP2 フィンガープリントをエミュレートし、プロファイルの `cf_clearance` Cookie を再送します。
+ブラウザ認証のプロファイルでは、macOS Keychain の **Chrome Safe Storage** キーで Chrome の Cookie を復号し、各プロバイダの使用量エンドポイントを呼びます。Grok は CLI の OAuth 情報を使います。Antigravity は、起動中のアプリに問い合わせるか、`agy usage --json` を実行します (Google との通信は `agy` が行います)。どちらからも取得できなければ、CLI の OAuth トークンを使います。`claude.ai` と `chatgpt.com` は Cloudflare の背後にあるため、HTTP クライアント ([`wreq`](https://crates.io/crates/wreq)) が Chrome の TLS/HTTP2 フィンガープリントをエミュレートし、プロファイルの `cf_clearance` Cookie を再送します。
 
 Anthropic / OpenAI / Google / PixelLab / xAI への認証付き使用量リクエスト以外、データは外部に出ません。トークンや Cookie を出力・保存することもありません。
 
@@ -265,7 +265,7 @@ Anthropic / OpenAI / Google / PixelLab / xAI への認証付き使用量リク�
 - OAuth 系プロバイダには Chrome は不要です。Chrome が未インストール、`Local State` を読めない、Keychain のダイアログを拒否した、いずれの場合も、通常実行では stderr に `skipping Chrome profiles: …` を出したうえで Antigravity / Grok は描画を続けます。Chrome そのものが目的の `--list-profiles` / `--init-config` だけがエラーになります。取得対象が Chrome だけのときは Keychain のエラーをそのまま報告するので、ダイアログを承認して再実行すべきことが分かります
 - 設定ファイルが読めない場合は自動検出にフォールバックします。既定パスに設定が無いケースは無言ですが、`--config` で明示指定したパスが読めないときは stderr に報告します (パスのタイプミスが「設定が無視されている」ように見えるのを防ぐため)
 - `cf_clearance` Cookie が失効していると、その 1 アカウントだけ *Cloudflare challenge* エラーになります。該当サイトをその Chrome プロファイルで一度開いて更新し、再実行してください (他アカウントには影響しません)
-- Antigravity のモデルグループ別の週次クォータはローカルの `language_server` からしか取得できないため、両グループを表示するには Antigravity.app または `agy` が起動している必要があります。`~/.gemini` の OAuth トークンだけの場合、Google が `retrieveUserQuota` を `403` で拒否し、その行は *OAuth token lacks quota permission — open `agy` for full data* と表示されます
+- Antigravity のモデルグループ別の週次クォータは、起動中の Antigravity.app か、`agy login` でサインインした `agy` 1.5.28 以降から取得します。行が自動で表示されるのは、アプリか `agy` が起動中のときと、`~/.gemini` に OAuth トークンのファイルがあるときです。`ai-usage --only antigravity` なら、`agy` が起動していなくても取得します。OAuth トークンだけの場合、Google が `retrieveUserQuota` を `403` で拒否し、その行は *OAuth token lacks quota permission — open `agy` for full data* と表示されます
 - 使用量エンドポイントは **非公式 / リバースエンジニアリング** によるもので、変更される可能性があります
 
 ## 謝辞

@@ -71,7 +71,7 @@ disk_mounts = ["/Volumes/Archive"]  # extra local volumes after the startup disk
 | `profiles[].providers` | Chrome-provider subset to show for this profile | Claude / Codex / PixelLab |
 | `[antigravity].enabled` | Show the Antigravity row when detected | `true` |
 | `[antigravity].label` | Row label for Antigravity | `antigravity` |
-| `[antigravity].token_path` | Non-default OAuth token path | `~/.gemini/…` |
+| `[antigravity].token_path` | Non-default OAuth token path. When set, `ai-usage` does not run the `agy` command | `~/.gemini/…` |
 | `[grok].enabled` | Show the Grok row when detected | `true` |
 | `[grok].label` | Row label for Grok | `grok` |
 | `[grok].auth_path` | Non-default `auth.json` path | `~/.grok/auth.json` |

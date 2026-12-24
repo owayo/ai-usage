@@ -37,7 +37,7 @@ It reads each Chrome profile's session straight from the browser, so it can repo
 
 - **Multi-Account**: Reports every Chrome profile signed into Claude, Codex, or PixelLab — no re-login needed. Account labels fall back from the provider email to the Chrome profile email and then the profile name, skipping empty or malformed email values (including missing or duplicate `@` separators)
 - **Multi-Provider**: Claude (`claude.ai`), Codex (`chatgpt.com`), Antigravity (Google's `agy` CLI/IDE), PixelLab (`pixellab.ai`), and Grok (xAI's `grok` CLI) in one view
-- **Typed Windows**: Each quota carries its real cycle (5-hour, daily, weekly, or monthly) with a usage bar, percentage when available, and reset countdown — each row's badge (`5h` / `1d` / `1w` / `1m`) comes from the quota itself. A window without a reported percentage reads `usage unknown` instead of an empty bar that would look like 0%. Any row with only one window collapses both slots into a single wider bar. Older caches without cycle metadata retain provider-appropriate labels and reset-warning thresholds
+- **Typed Windows**: Each quota carries its real cycle (5-hour, daily, weekly, or monthly) with a usage bar, percentage when available, and reset countdown — each row's badge (`5h` / `1d` / `1w` / `1m`) comes from the quota itself. ChatGPT Free and Go accounts have one 30-day window for Codex, shown as `1m`. A window without a reported percentage reads `usage unknown` instead of an empty bar that would look like 0%. Any row with only one window collapses both slots into a single wider bar. Older caches without cycle metadata retain provider-appropriate labels and reset-warning thresholds
 - **Claude Fable** weekly usage and reset countdown appear in the table and TUI when Claude reports the window. Add `--statusline-fable` to show it in the statusline. JSON includes the window under `fable` on the same account
 - **Manual Resets**: Claude and Codex rows show how many manual resets of the weekly limit remain and when each grant expires — the table and the TUI list every expiry, while the statusline shows the total and the nearest date. Full resets and weekly-only resets count as one number without a kind label, so the same grant reads the same on every account. Fable, five-hour-only, and other resets are not displayed; `--json` still lists them. The statusline and the TUI show a date in red once fewer than seven days remain. A row with no weekly resets left shows no reset entry. A count that could not be fetched reads `?`, and expired grants drop out even when rendering an older cache
 - **Cloudflare-Safe**: Emulates Chrome's TLS/HTTP2 fingerprint via [`wreq`](https://crates.io/crates/wreq) and replays `cf_clearance` cookies
@@ -54,7 +54,7 @@ It reads each Chrome profile's session straight from the browser, so it can repo
 - **OS**: macOS on Apple Silicon
 - **Browser**: Google Chrome (signed into Claude, Codex, and/or PixelLab) for browser-backed providers. Chrome is optional if you only use the OAuth-backed providers below — when it is missing, `ai-usage` notes it on stderr and reports the remaining providers
 - **Build from source**: Rust and CMake are required for the BoringSSL build inside [`wreq`](https://crates.io/crates/wreq). `make setup` installs the versions pinned in `mise.toml`. A direct `cargo install` needs CMake on `PATH` (for example, `brew install cmake`)
-- **Optional**: Antigravity app, `agy` CLI, or `~/.gemini` OAuth token for Antigravity usage. Refreshing a token also needs the app's OAuth client or the environment overrides described in [Architecture](docs/architecture.md)
+- **Optional**: Antigravity app, `agy` CLI (1.5.28 or later recommended), or `~/.gemini` OAuth token for Antigravity usage. Refreshing a token also needs the app's OAuth client or the environment overrides described in [Architecture](docs/architecture.md)
 - **Optional**: `grok` CLI signed in (`~/.grok/auth.json`) for Grok usage
 
 ## Installation
@@ -252,7 +252,7 @@ flowchart LR
     D --> E[Render Table / JSON]
 ```
 
-For browser-backed profiles, `ai-usage` decrypts Chrome's cookies with the **Chrome Safe Storage** key from your macOS Keychain and calls each provider's usage endpoint. Antigravity and Grok use their CLI OAuth credentials instead. `claude.ai` and `chatgpt.com` sit behind Cloudflare, so the HTTP client ([`wreq`](https://crates.io/crates/wreq)) emulates Chrome's TLS/HTTP2 fingerprint and replays the profile's `cf_clearance` cookie.
+For browser-backed profiles, `ai-usage` decrypts Chrome's cookies with the **Chrome Safe Storage** key from your macOS Keychain and calls each provider's usage endpoint. Grok uses its CLI's OAuth credentials. For Antigravity, `ai-usage` asks the running app or runs `agy usage --json`, which contacts Google itself, and falls back to the CLI's OAuth token. `claude.ai` and `chatgpt.com` sit behind Cloudflare, so the HTTP client ([`wreq`](https://crates.io/crates/wreq)) emulates Chrome's TLS/HTTP2 fingerprint and replays the profile's `cf_clearance` cookie.
 
 Nothing leaves your machine except authenticated usage requests to Anthropic, OpenAI, Google, PixelLab, and xAI. No tokens or cookies are printed or stored.
 
@@ -265,7 +265,7 @@ Per-provider endpoints, cookie handling, and the retry policy: [docs/architectur
 - Chrome is optional for the OAuth-only providers. When Chrome isn't installed, its `Local State` can't be read, or you decline the Keychain prompt, a normal run prints `skipping Chrome profiles: …` on stderr and still renders Antigravity and Grok. Only `--list-profiles` / `--init-config` fail outright, since Chrome is the whole point of those modes — and when Chrome is the *only* target, the Keychain error is reported verbatim so you know to approve the prompt and re-run.
 - An unreadable config falls back to auto-discovery. A missing *default* config is silent, but a `--config` path you passed explicitly is reported on stderr, so a typo doesn't masquerade as "my config is being ignored".
 - If a `cf_clearance` cookie has gone stale you'll see a *Cloudflare challenge* error for that one account — open the relevant site once in that Chrome profile to refresh it, then re-run. Other accounts are unaffected.
-- Antigravity's grouped weekly quota is served only by the local `language_server`, so Antigravity.app or `agy` has to be running to see both model groups. With just the `~/.gemini` OAuth token, Google may reject `retrieveUserQuota` with a `403`, and the row reads *OAuth token lacks quota permission — open `agy` for full data*.
+- Antigravity's weekly quota per model group comes from the running Antigravity.app, or from `agy` 1.5.28 or later signed in with `agy login`. The row appears automatically while the app or `agy` is running, or when an OAuth token file exists under `~/.gemini`. `ai-usage --only antigravity` asks `agy` even when it is not running. With just the OAuth token, Google may reject `retrieveUserQuota` with a `403`, and the row reads *OAuth token lacks quota permission — open `agy` for full data*.
 - The usage endpoints are **undocumented / reverse-engineered** and may change.
 
 ## Acknowledgements

@@ -35,6 +35,7 @@ shows this Mac's disk usage at the bottom, and `--disk` prints it on its own.
 | `src/render/palette.rs` | Colors shared by the statusline and the TUI: `Paint` (foreground + bold), the four-step `Level` scale, `LABEL` / `MUTED` / `ALERT`, the provider marker and brand RGB (also used by the table), and the reset-countdown and manual-reset-deadline colors. The statusline converts a `Paint` to ANSI SGR (`--disk` reuses that conversion), the TUI to a ratatui `Style`. |
 | `src/render/tui.rs` / `src/render/tui/disk.rs` | TUI event loop and layout; the disk panel's placement and the bar width and text detail chosen for the terminal width. |
 | `src/lib.rs`     | CLI, config-row binding and provider resolution, concurrent fetch, and the `--disk` branch with its target resolution. |
+| `src/test_support.rs` | Helpers shared by the unit tests (`#[cfg(test)]` only): a self-deleting temporary directory, a loopback HTTP server with canned responses, and a client that ignores proxies. |
 
 ## Transient failures vs auth failures
 
@@ -113,6 +114,12 @@ and falls back to Homebrew for a missing CMake.
 `-D warnings`) then `make test`. Other targets: `make build` · `make release` ·
 `make install` (default `INSTALL_PATH` is `/usr/local/bin`).
 
+If the BoringSSL build stops because the C compiler "is not able to compile a simple
+test program" and the log shows `No version is set for shim: gmake`, CMake found the mise
+shim of a `make` that this project does not pin. Give the shim a default with
+`mise use -g make@<version>`, or remove mise's `shims` directory from `PATH` for the build.
+CMake caches the path it found, so run `cargo clean -p btls-sys` before retrying.
+
 Each module ships unit tests next to its source (`#[cfg(test)] mod tests`),
 covering pure logic: cookie decryption round-trips and malformed schema-v24
 prefix rejection, live WAL visibility through read-only Cookie DB access, exact provider-domain
@@ -121,7 +128,8 @@ filtering, numeric session-cookie chunk name matching (`.0`, `.1`, ...)
 `Local State` failure modes (missing file, malformed JSON, absent or non-object
 `profile.info_cache`, non-string profile names)
 (`profiles.rs`), org/window parsing plus duration-based (not position-based)
-primary/secondary window classification with its 8-hour boundary, the
+primary/secondary window classification with its 8-hour, 2-day and 14-day
+boundaries, the single 30-day window of ChatGPT Free / Go, the
 position fallback taken when `limit_window_seconds` is absent or null, and the
 rule that an unparsable window never overwrites an already-filled slot
 (`claude.rs`/`codex.rs`), TOML config
@@ -139,8 +147,11 @@ Antigravity quota parsing including nested/flat
 `resetTime`, case-insensitive weekly detection across `window` / `bucketId` /
 `displayName` with its reset-distance fallback,
 app/IDE CSRF process-argument extraction, overflow-safe token expiry,
-the local-path timeout budget that keeps the OAuth fallback reachable,
-loopback-only `lsof` listen-port parsing, plus wrapped/flat
+the local and command timeout budgets that keep the OAuth fallback reachable,
+loopback-only `lsof` listen-port parsing, the `agy` command path driven by a fake
+`agy` script (version and sign-in checks before the usage command, other commands
+named `agy`, the time left for OAuth, its retries, and the reason shown when it fails
+too, a `PATH` lookup that skips relative directories), plus wrapped/flat
 `GetUserStatus` shapes (`antigravity.rs`), PixelLab Supabase cookie parsing
 (legacy JSON-array + `base64-…` unpadded Base64URL object forms + standard-Base64
 compatibility + `.0/.1` chunk join), overflow-safe JWT `exp` /
@@ -183,10 +194,21 @@ config rows under `--profile` / `--only` (`lib.rs`), `jwt::claims` with padded/u
 payloads, `config::expand_home`, `cookies::load` end to end (schema v24 hash stripping,
 older schemas, unrelated hosts, a path with space/`?`/`#`), and `http.rs` response
 classification against a local `std::net::TcpListener` HTTP/1.1 server (retryable 503 /
-429 / connection closed before responding / Cloudflare challenge vs. non-retryable 401 /
-malformed JSON, plus the headers sent). Those HTTP tests build their client with
-`no_proxy()` so a system proxy cannot intercept loopback requests, and they keep each
-listener bound for the whole test so a parallel test cannot take over its port.
+429 / connection closed before responding or partway through the body / Cloudflare
+challenge vs. non-retryable 401 / malformed JSON, plus the headers sent). Those HTTP tests
+build their client with `no_proxy()` so a system proxy cannot intercept loopback requests,
+and they keep each listener bound for the whole test so a parallel test cannot take over
+its port. The server and the client live in `src/test_support.rs`; use them, and its
+`TempDir`, for new tests that need HTTP or files.
+
+The same helpers drive the Grok refresh (token rotation, the new expiry, and which
+failures ask for a new login) and the search for a refusal at the end of the CLI log.
+`lib.rs` also tests that a run ends early only when every provider is excluded, that a
+cached report names its file when it cannot be read, that only transient failures are
+retried, and that one broken cookie store does not hide the others. The TUI key handling
+is tested through `App::handle_key` without a terminal. The CLI tests add `--debug`
+(stderr only), the default config path under `XDG_CONFIG_HOME`, the modes that fail
+without Chrome, and `--tui` without a terminal.
 
 The disk panel adds capacity normalization (important-usage capacity of `0`, missing,
 or above the total falls back to plain free space with an unknown purgeable size; a
@@ -280,7 +302,7 @@ accounts sharing a Chrome profile name are told apart by `profile_email`).
 - Grok の拒否の記録 (`limit_observation`) は、現在の状態ではなく過去の出来事として出す。拒否でサーバーが返す `actual` はライブの値ではない。21時間あいた拒否のあいだに成功した要求が3件あっても、615636のまま変わらなかった。手元の要求ごとのトークン数の記録とも合わない。今の使用量と回復の時刻は、モデルへの要求を送らなければ分からない。要求は利用枠を消費するため、ai-usage は送らない。記録を `used_percent`・`resets_at`・推定の回復時刻に変換しない。拒否から24時間を過ぎて記録を出さなくなっても、そのモデルが使えるようになったとは扱わない。
 - 拒否の記録は `usage unknown` と並べて出す。TUI は2行で、`24h  usage unknown · grok-4.7 (rolling)` の次の行に `refused 2h ago (11/06 金 08:08) · server reported 615636/600000 tokens` を出す。日時はリセット日時と同じ形 (`MM/DD 曜 HH:MM`、ローカル時刻) にする。statusline は `24h grok-4.7 refused 2h ago` を、枠の無い行では `usage unknown` の直後に、枠のある行では枠の欄の後ろに足す。テーブルは短期枠の欄に `24h grok-4.7 · usage unknown · refused 2h ago` を出し、短期枠がある行では枠を隠さず同じ欄の2行目に足す。
 - 拒否の記録の色は、使用率の `Level::Caution` と同じ黄 (`render/palette.rs` の `REFUSAL`、256色の178) にする。TUI で黄にするのは `refused … ago (日時)` だけで、`usage unknown` とトークン数は `MUTED`、`24h` とモデル名は `LABEL` にする。statusline は記録の全体を黄にする。テーブルは comfy-table の名前付きの黄 (テーブルの使用率60〜85%と同じ `Color::Yellow`) で記録のセルを塗る。短期枠と記録が同じセルに並ぶときは、セルに色を付けない。comfy-table はセルに1色しか付けられず、付けると記録が短期枠の段階色 (90%なら赤) になるため。`ALERT` の赤は取得の失敗と残り7日未満の手動リセットの期限に残し、拒否の記録には使わない。赤は、ローリング枠がもう空いているかもしれないのに「いま止められている」と読める。
-- stdout へは `render::write_stdout` で書き、`print!` / `println!` を使わない。読み手が先に閉じた pipe (`| head`) は panic させず、`main` で終了コード 0 の正常終了にする。
+- stdout へは `render::write_stdout` で書き、`print!` / `println!` を使わない。読み手が先に閉じた pipe (`| head`) は panic させず、`run_cli` で終了コード 0 の正常終了にする。
 - `--reset-at` のときは、長期枠の日時を出せない行 (時刻不明・リセット済み・長期枠なし・短期枠のみ) にも同じ17桁を空け、後ろに続く `↻` の列を揃える。
 - TUI と statusline の利用枠のリセット日時は、括弧も含めて直前の残り時間と同じ色にする。同じ残り秒数と周期のしきい値から求めた `Paint` / `Style` を再利用し、日時だけ別に色を判定しない。
 - TUI と statusline に共通する要素の色は、`render/palette.rs` の同じ関数で決める。各レンダラーは `Paint` の変換 (statusline は ANSI SGR、TUI は ratatui の `Style`) だけを持ち、色番号を描画側に直接書かない。
@@ -323,8 +345,8 @@ minor versions (0.16 → 0.17), so bump both crates together and re-check the AP
 surface used in `http.rs` / `antigravity.rs` (`emulation`,
 `tls_cert_verification`, `tls_verify_hostname`, `RequestBuilder::form`).
 
-`wreq` 0.16 depends on `lru` ≥ 0.18.2, which fixes RUSTSEC-2026-0002
-(`iter_mut`) and RUSTSEC-2026-0253 (`pop`). The former
+`wreq` 0.16 depends on `lru` 0.18.2 or later (0.19.x since 0.16.5), which fixes
+RUSTSEC-2026-0002 (`iter_mut`) and RUSTSEC-2026-0253 (`pop`). The former
 `pool_max_idle_per_host(0)` workaround that disabled connection pooling was
 therefore removed; run `cargo audit` after every dependency update.
 
@@ -365,6 +387,24 @@ Add a `Provider` variant in `model.rs`, a `fetch()` module returning `Usage`,
 and a matching `FetchSpec` variant in `lib.rs`, plus provider-specific render
 metadata. Every returned `Window` must carry its real `WindowKind`; renderers
 must not infer a period from the provider.
+
+## Usage windows
+
+- **Codex** — `window_kind` in `codex.rs` derives the kind from
+  `limit_window_seconds`: up to 8 hours is `FiveHour`, up to 2 days `Daily`, up to
+  14 days `Weekly`, and anything longer `Monthly`. `FiveHour` fills the short slot,
+  everything else the long one. Never label by position: ChatGPT Free and Go return
+  their only window as `primary_window` with `2592000` seconds (30 days) and
+  `secondary_window: null`. The position is used only when the length is missing.
+- **Claude Fable** — `parse_fable_window` in `claude.rs` reads the `limits[]` entry
+  with `kind: "weekly_scoped"`, `scope.model.display_name` `Fable`, and a null or
+  absent `scope.surface`; `percent` is the share of the Fable window itself.
+  Responses without that entry fall back to `seven_day_overage_included`. The
+  window is `Usage.fable`, not `long`: it must not replace the `1w` window. The CLI
+  report carries it as `CliAccount.fable`, while the library's `Report` leaves it
+  out. The table and the TUI show it whenever Claude reports it; the statusline
+  needs `--statusline-fable`. Claude's cache keys start with `claude-v2-` so results
+  saved before the window existed are not reused.
 
 ## Manual resets
 
@@ -484,7 +524,9 @@ Map to `Usage`:
 
 Implemented in `src/antigravity.rs` — auto-discovered when a `~/.gemini` token or
 a running `agy` is found; configurable via the top-level `[antigravity]` table.
-Each model group is one row (`UsageRow { group_label, usage }`), shown as
+`--only antigravity` skips that discovery, so it works while `agy` is not running.
+Discovery does not run `agy login --status`, which would add over a second to every
+uncached run. Each model group is one row (`UsageRow { group_label, usage }`), shown as
 `Antigravity · Gemini` / `Antigravity · Claude&GPT`.
 
 Antigravity (Google's agentic IDE + the `agy` CLI) reports per-model-group quota
@@ -497,21 +539,39 @@ needs an auth path separate from `cookies.rs`.
 provider** — the most complete reverse-engineering of these sources:
 <https://github.com/steipete/CodexBar/blob/main/docs/antigravity.md>.
 
-Quota sources, in CodexBar's preference order:
+Quota sources, tried in this order (1 and 3 follow CodexBar; for 2 see
+[ADR 0002](docs/adr/0002-antigravity-usage-command.md)):
 
-1. **Local `language_server`** (Antigravity app or `agy` CLI) — a localhost
-   HTTPS server. `POST https://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`
+1. **Local `language_server`** (Antigravity app / IDE, and `agy` up to 1.5.31) — a
+   localhost HTTPS server. `POST https://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`
    returns the richest payload (both groups, weekly + 5-hour). Find `<port>` with
-   `lsof` on the running process; the `agy` CLI path needs no CSRF token (app/IDE
+   `lsof` on the running process; `agy` up to 1.5.31 needs no CSRF token (app/IDE
    paths read `--csrf_token` from process args). Only works while the app / `agy`
-   is running.
-2. **OAuth remote** — `POST https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`
+   is running. From 1.5.32 `agy` listens on plain HTTP only and answers
+   `401 unauthenticated: missing CSRF token`, so this source fails and the next one runs.
+2. **`agy usage --json`** (`agy` 1.5.28 or later) — the public command, which returns the
+   same groups in snake_case under `/command/data` (`name`, `buckets[].id`,
+   `remaining_fraction`, `reset_time`). `agy_candidates` lists `agy` in the absolute
+   directories on `PATH`, then `~/.local/bin`, and `cli_fetch` uses the first one whose
+   `--version` is 1.5.28 or later. That release added `login --status` and stopped
+   reporting an unknown remainder as `0`; an older `agy` may take `usage` as a prompt and
+   spend quota. The check also skips the IDE's launcher, which can be on `PATH` under the
+   same name. `cli_usage` then runs `agy login --status`, because a usage display must not
+   start a sign-in. `agy` runs in `/` with no stdin. Do not look for `agy`'s CSRF token or
+   read its credentials from the Keychain. A configured `token_path` turns this source off,
+   because `agy` may be signed in to a different account.
+3. **OAuth remote** — `POST https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`
    with `Authorization: Bearer <token>`, returning Gemini per-model **daily**
    buckets (`{buckets:[{modelId, remainingFraction, resetTime}]}`; body `{}`).
-   Note `retrieveUserQuotaSummary` returns **403** over OAuth — the grouped
-   weekly view is local-only, so the OAuth fallback collapses to a single
-   representative Gemini row. The token is under `~/.gemini/` (the `agy` CLI token
-   store / `oauth_creds.json`); refresh via `oauth2.googleapis.com/token` using
+   Note `retrieveUserQuotaSummary` returns **403** over OAuth, so this fallback has
+   no groups and collapses to a single
+   representative Gemini row. The token is under `~/.gemini/` (`agy`'s file-based token
+   store / `oauth_creds.json`). `agy` normally keeps its token in the Keychain and writes
+   that file only when the Keychain is unavailable, for example over SSH.
+   When this source fails too, the row reports why `agy` failed, if a supported `agy` was
+   found. In that case `cli_or_oauth` retries temporary OAuth errors itself, because the
+   retry in `lib.rs` would start over and run `agy` again.
+   Refresh via `oauth2.googleapis.com/token` using
    Antigravity's **own** OAuth client (its `gemini-cli` client is rejected with
    `unauthorized_client`). Discover the client id/secret from `Antigravity.app`,
    or override with `ANTIGRAVITY_OAUTH_CLIENT_ID` / `ANTIGRAVITY_OAUTH_CLIENT_SECRET`.
@@ -530,8 +590,10 @@ disable TLS certificate **and** hostname verification for the self-signed
   `local_endpoints()` returns the product of processes × listening ports and
   issues two requests per endpoint. Without the cap, one hung language_server
   consumes `lib.rs`'s `JOB_DEADLINE` and the OAuth fallback never runs — the
-  row fails even with a valid token. `local_timeouts_leave_budget_for_the_oauth_fallback`
-  locks this relationship in.
+  row fails even with a valid token. The `agy` commands take 6 to 10 seconds and get
+  whatever time the local path leaves, minus `OAUTH_RESERVE`. `FETCH_TIMEOUT` ends the
+  fetch just before `JOB_DEADLINE`, which would replace the reason from `agy` with a
+  generic timeout. `local_timeouts_leave_budget_for_the_oauth_fallback` checks this split.
 
 Map to `Window`: `groups[].buckets[].remaining.remainingFraction` or flat
 `remainingFraction` → `used_percent = (1 - remainingFraction) * 100`; bucket
@@ -548,7 +610,8 @@ and shifts between Antigravity releases.
 
 As of 2026-07 the local `language_server` `RetrieveUserQuotaSummary` response
 returns **only `window: "weekly"` buckets** per group (its own description
-line says *"Within each group, models share a weekly limit"*). So both
+line says *"Within each group, models share a weekly limit"*); `agy usage --json`
+did the same in 2026-12. So both
 groups' `short` slots are `None` and the render layer collapses them
 into the same merged wide bar as PixelLab. Keep the `is_weekly` /
 `short` split code — if Antigravity restores 5-hour buckets in a future
@@ -716,8 +779,9 @@ changes, the new cache file doesn't exist yet, so every usage row — Antigravit
 included — is briefly empty until the first draw spawns the background
 `ai-usage --json` that repopulates it. That's a cache-warmup delay, not a fetch
 failure. Confirm with `ai-usage --only antigravity --json` before digging into a
-provider: a populated `Claude&GPT` row means the local `agy` language_server
-path is working (the OAuth fallback collapses to a single Gemini row).
+provider: a `weekly` window means the local quota server or `agy usage --json` is
+working, while the OAuth fallback gives a single Gemini row with a daily window. Some
+accounts have only the Gemini group, so a missing `Claude&GPT` row is not a failure.
 
 ## Repo hygiene
 

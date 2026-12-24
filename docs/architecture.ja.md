@@ -20,23 +20,41 @@ flowchart LR
    `five_hour` / `seven_day` の `{utilization, resets_at}` を取得。同じ呼び出しに
    `?cedar_ember=1` を付け、手動リセットの付与分 (`cedar_ember.grants[]` の `resets_left`、
    回復する枠 `clears`、Fable の使用量を週間上限から外す印 `gives_back_weekly`、期限 `ends_at`、一時停止 `paused`)
-   も読みます。
+   も読みます。Claude Fable 専用の週間枠は、`limits[]` のうち `kind` が `weekly_scoped`、
+   `scope.model.display_name` が `Fable` で、`scope.surface` が `null` か無いものから読みます。
+   該当する要素が無い応答では、`seven_day_overage_included` を使います。
 3. **Codex** — `__Secure-next-auth.session-token` Cookie を `chatgpt.com/api/auth/session` で
    Bearer トークンに交換し、`chatgpt.com/backend-api/wham/usage` を呼んで
-   `rate_limit.primary_window` / `secondary_window` を取得。手動リセットの残数は
+   `rate_limit.primary_window` / `secondary_window` を取得。枠のバッジは、並び順ではなく
+   `limit_window_seconds` で決めます。8時間以下は `5h`、2日以下は `1d`、14日以下は `1w`、
+   それより長ければ `1m` です。ChatGPT の Free と Go は `primary_window` に30日の枠を1つだけ
+   返すため、`1m` と表示します。手動リセットの残数は
    `wham/rate-limit-reset-credits` (`available_count` と `credits[]`) から並行して取得し、
    5 秒で打ち切ります。この補助取得が失敗しても使用量の行は残り、残数は `?` になります。
-4. **Antigravity** — `~/.gemini` の OAuth トークンを読み (必要に応じて refresh)、
-   Antigravity.app または `agy` の起動中は localhost の quota サーバー (グループ別の詳細
-   ペイロード)を優先します。app/IDE はプロセス引数の `--csrf_token` で認証し、`agy` は
-   token 不要のローカル endpoint を使います。どちらも利用できない場合は Google の
-   `cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` にフォールバックします。
-   表示用の最も制約が厳しい bucket は、nested / flat 両方の `remainingFraction` 形を読んで選び、
-   数値がない bucket は除外します。
-   ローカル quota は実周期に応じて `1w` / `5h`、OAuth fallback の日次 quota は `1d` と表示します。
-   プロセスと待受ポートの探索は非同期に実行し、各 `ps` / `lsof` に1秒の期限を設けます。
-   期限切れやキャンセル時は探索用プロセスも終了します。探索を含むローカル経路全体を
-   5秒で打ち切り、OAuth フォールバックの時間を確保します。
+4. **Antigravity** — 次の3つを順に試し、最初に取得できた結果を使います。最初の2つは、
+   モデルグループごとに1行を返します。3つ目を試す時間を残すため、最初の2つは合わせて15秒で
+   打ち切ります。
+   1. **起動中の Antigravity.app・IDE・`agy` が localhost で動かす quota サーバー**。app/IDE は
+      プロセス引数の `--csrf_token` で認証します。`agy` は 1.5.31 まで、トークン不要の
+      endpoint を公開しています。それより新しい版は CSRF トークンを要求しますが、ai-usage は
+      そのトークンを探しません。プロセスと待受ポートの探索は非同期に実行し、各 `ps` / `lsof`
+      に1秒の期限を設けます。期限切れやキャンセル時は、探索用のプロセスも終了します。探索を
+      含めて5秒で打ち切ります。
+   2. **`agy usage --json`**。`PATH` か `~/.local/bin` にある `agy` 1.5.28 以降で使います。
+      それより古い版と、IDE の起動コマンドのように名前が同じだけのコマンドは飛ばします。
+      先に `agy login --status` を確かめるので、サインアウト中の `agy` に使用量は問い合わせません。
+      認証情報は `agy` が自分で読みます。`agy` を起動しておく必要もありません。作業中の
+      プロジェクトを読み込ませないよう、`/` で実行します。`[antigravity].token_path` を指定すると、
+      この方法は使いません。`agy` が別のアカウントでサインインしている可能性があるためです。
+   3. **Google の `cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`**。`~/.gemini` の
+      OAuth トークンか、`[antigravity].token_path` のトークンを使います (必要に応じて refresh)。
+      これも失敗したときは、`agy` で取得できなかった理由を行に表示します。使える `agy` が
+      無ければ、OAuth のエラーを表示します。
+
+   1つのグループに同じ周期の bucket が複数あれば、最も制約が厳しいものを表示します。OAuth の
+   応答にはグループが無いので、全体で最も制約が厳しい bucket を1行で表示します。
+   `remainingFraction` は nested / flat のどちらの形も読み、数値がない bucket は除外します。
+   グループ別の quota は実周期に応じて `1w` / `5h`、OAuth の日次 quota は `1d` と表示します。
    トークン更新には Antigravity.app から取得する OAuth クライアント情報、または
    `ANTIGRAVITY_OAUTH_CLIENT_ID` / `ANTIGRAVITY_OAUTH_CLIENT_SECRET` の指定が必要です。
    両方とも利用できない場合、期限切れのトークンファイルだけでは取得できません。
