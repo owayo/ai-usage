@@ -13,27 +13,27 @@ bundled-sqlite = ["rusqlite/bundled"]
 
 [dependencies]
 # 暗号: RustCrypto — AES-128-CBC + PBKDF2-HMAC-SHA1(Chrome macOS "v10" Cookie 方式)
-aes = "0.9.3"
+aes = "0.9.4"
 cbc = { version = "0.2.1", features = ["alloc", "block-padding"] }
 pbkdf2 = "0.13.0"
 sha1 = "0.11.0"
 
 # 保存 / エンコード
-rusqlite = { version = "0.41.1" }
+rusqlite = { version = "0.44.0" }
 base64 = "0.23.1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 # Chrome TLS/HTTP2 エミュレーション付き HTTP(replay した cf_clearance で Cloudflare を通す)
 # wreq 5.x / wreq-util 2.x は yank 済み(番号リセット: 5.3.0 → 0.15.3、現行系列は 0.16.x + 0.2.x)。
 # `form` は `.form()` に必要(0.16 で opt-in 化)。`system-proxy` は 5.x 既定の macOS
 # システムプロキシ検出(旧 `macos-system-configuration`)を維持するため明示する。
-wreq = { version = "0.16.1", features = ["gzip", "brotli", "zstd", "deflate", "form", "system-proxy"] }
-wreq-util = "0.2.0"
+wreq = { version = "0.16.5", features = ["gzip", "brotli", "zstd", "deflate", "form", "system-proxy"] }
+wreq-util = "0.2.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "process"] }
 
 # CLI / 出力
-clap = { version = "4.6.7", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 comfy-table = "8.0.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 crossterm = "0.29"
@@ -41,11 +41,11 @@ crossterm = "0.29"
 # 幅を計算するため、両レンダラーで文字幅の解釈を揃えられる(新規の推移的依存は増えない)。
 unicode-width = "0.2.3"
 # 表示名を絵文字や結合文字の途中で切らないため、書記素の境界で切り詰める。
-unicode-segmentation = "1.13.3"
+unicode-segmentation = "1.14.0"
 chrono = { version = "0.4.45", features = ["serde"] }
 dirs = "7.0.0"
-anyhow = "1.0.104"
-toml = "1.1.8"
+anyhow = "1.0.105"
+toml = "1.2.3"
 
 # TUI のディスク欄 (src/disk/macos.rs)。Finder と同じ「利用可能」(パージ可能な領域を含む) は
 # NSURL のリソース値でしか取れない。objc2-foundation は必要なクラスだけを有効にし、CFURL 版
