@@ -369,10 +369,15 @@ impl Job {
             fetch.provider(),
             source.as_deref().unwrap_or(std::path::Path::new(".")),
         );
-        let fingerprint = source
+        let mut fingerprint = source
             .as_deref()
             .map(cache::file_fingerprint)
             .unwrap_or_default();
+        // `token_path` を指定すると `agy` を使わない。`agy` は別のアカウントかもしれないので、同じ
+        // ファイルを指していても、指定の前後で結果を使い回さない。
+        if matches!(&fetch, FetchSpec::Antigravity(Some(cfg)) if cfg.token_path.is_some()) {
+            fingerprint.push_str(":token_path");
+        }
         Self {
             cache_key,
             fingerprint,
@@ -1491,6 +1496,34 @@ mod tests {
         assert!(credentials.key.get().is_none());
         assert!(credentials.cookies.get().is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn configured_token_path_does_not_share_results_with_the_agy_command() {
+        // 指定が無いときに見つかるファイルを `token_path` で指すと、キーは同じになる。`agy` が返した
+        // 別のアカウントの枠を使わないよう、fingerprint で区別する。
+        let dir = test_support::TempDir::new();
+        let path = dir.write("token.json", "{}");
+        let configured = Some(path.display().to_string());
+        let antigravity = config::AntigravityCfg {
+            token_path: configured.clone(),
+            ..Default::default()
+        };
+        let job = Job::oauth(
+            "Antigravity",
+            None,
+            FetchSpec::Antigravity(Some(antigravity)),
+        );
+        assert_eq!(job.cache_key, cache::key(Provider::Antigravity, &path));
+        assert_ne!(job.fingerprint, cache::file_fingerprint(&path));
+
+        // Grok の取得方法は 1 つなので、ファイルが同じなら結果も同じ。
+        let grok = config::GrokCfg {
+            auth_path: configured,
+            ..Default::default()
+        };
+        let job = Job::oauth("Grok", None, FetchSpec::Grok(Some(grok)));
+        assert_eq!(job.fingerprint, cache::file_fingerprint(&path));
     }
 
     #[test]

@@ -55,11 +55,16 @@ pub fn key(provider: Provider, source: &Path) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    if provider == Provider::Claude {
-        // Fable 枠の取得に対応した結果だけを再利用する。旧バイナリの書き込み先も分ける。
-        format!("claude-v2-{source_key}")
-    } else {
-        source_key
+    // 旧バイナリの結果に足りないものがあれば、キーを変えて取得し直す。書き込み先も分かれるので、
+    // 新旧のバイナリを併用しても、互いの結果を上書きしない。
+    match provider {
+        // Fable の枠を含まない。
+        Provider::Claude => format!("claude-v2-{source_key}"),
+        // 30 日の枠を週次としている。枠の長さは保存しないので、読んだ後では直せない。
+        Provider::Codex => format!("codex-v2-{source_key}"),
+        // `agy usage --json` を使わず、`token_path` の指定の有無も区別していない。
+        Provider::Antigravity => format!("antigravity-v2-{source_key}"),
+        Provider::PixelLab | Provider::Grok => source_key,
     }
 }
 
@@ -639,38 +644,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claude_cache_refreshes_rows_saved_before_fable_support() {
-        let dir = TestDir::new();
-        let cache = dir.cache(false);
-        let source = dir.0.canonicalize().unwrap();
-        let mut legacy = Sha1::new();
-        legacy.update(b"Claude\0");
-        legacy.update(source.as_os_str().as_encoded_bytes());
-        let legacy_key: String = legacy
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        fs::create_dir_all(&cache.root).unwrap();
-        cache
-            .write(&legacy_key, &entry(SystemTime::now(), false))
-            .unwrap();
-        assert!(cache.read(&legacy_key, "auth").is_some());
+    async fn rows_saved_by_older_versions_are_fetched_again() {
+        // Claude は Fable の枠を読む前、Codex は 30 日の枠を週次としていた頃、Antigravity は `agy` の
+        // コマンドを使う前の結果を使わない。
+        for (provider, label) in [
+            (Provider::Claude, "Claude"),
+            (Provider::Codex, "Codex"),
+            (Provider::Antigravity, "Antigravity"),
+        ] {
+            let dir = TestDir::new();
+            let cache = dir.cache(false);
+            let source = dir.0.canonicalize().unwrap();
+            let mut legacy = Sha1::new();
+            legacy.update(format!("{label}\0"));
+            legacy.update(source.as_os_str().as_encoded_bytes());
+            let legacy_key: String = legacy
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            fs::create_dir_all(&cache.root).unwrap();
+            cache
+                .write(&legacy_key, &entry(SystemTime::now(), false))
+                .unwrap();
+            assert!(cache.read(&legacy_key, "auth").is_some(), "{label}");
 
-        let key = key(Provider::Claude, &source);
-        let updated = cache
-            .fetch(&key, "auth", async {
-                let mut fetched = rows();
-                fetched[0].usage.fable = Some(Window {
-                    kind: WindowKind::Weekly,
-                    used_percent: Some(0.0),
-                    resets_at: None,
-                });
-                Ok(fetched)
-            })
-            .await
-            .unwrap();
-        assert!(updated[0].usage.fable.is_some());
-        assert!(cache.read(&key, "auth").is_some());
+            let key = key(provider, &source);
+            let updated = cache
+                .fetch(&key, "auth", async {
+                    let mut fetched = rows();
+                    fetched[0].usage.long = Some(Window {
+                        kind: WindowKind::Monthly,
+                        used_percent: Some(0.0),
+                        resets_at: None,
+                    });
+                    Ok(fetched)
+                })
+                .await
+                .unwrap();
+            assert!(updated[0].usage.long.is_some(), "{label}");
+            assert!(cache.read(&key, "auth").is_some(), "{label}");
+        }
     }
 }
