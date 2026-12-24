@@ -1,22 +1,27 @@
 //! Antigravity(Google の agentic IDE + `agy` CLI)の使用量取得。
 //!
-//! CodexBar に合わせて、以下の 2 経路を順に試す:
-//!   1. **Local language_server** — `agy`(またはアプリ)実行中に localhost HTTPS の
-//!      Connect-RPC endpoint を提供する。`RetrieveUserQuotaSummary` は `agy /usage`
-//!      に表示される "Gemini Models" / "Claude and GPT models" の週次グループを返し、
-//!      `GetUserStatus` はアカウント email と plan を補う。
-//!   2. **OAuth remote** — `~/.gemini` の OAuth token(必要なら自動 refresh)で
+//! 以下の 3 経路を順に試す:
+//!   1. **Local language_server** — アプリ / IDE と、1.5.31 までの `agy` が、実行中に
+//!      localhost HTTPS の Connect-RPC endpoint を提供する。`RetrieveUserQuotaSummary` は
+//!      `agy /usage` に表示される "Gemini Models" / "Claude and GPT models" の週次グループを
+//!      返し、`GetUserStatus` はアカウント email と plan を補う。
+//!   2. **`agy usage --json`** — `agy` の公式コマンド。1.5.32 以降の `agy` は HTTPS の待受を
+//!      やめ、残る HTTP の待受も CSRF token を要求する。認証情報もふだんは Keychain に置き、
+//!      ファイルには書かないので、1 と 3 では読めない。`agy` が起動していなくても、1 と同じ
+//!      グループ別の枠を返す。設定で `token_path` を指定しているときは使わない。
+//!   3. **OAuth remote** — `~/.gemini` の OAuth token(必要なら自動 refresh)で
 //!      `cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` を呼ぶ。実行中の
 //!      プロセスなしで使えるが、Gemini の per-model 日次 quota に限られる。
 //!
-//! Claude/Codex と違って Chrome Cookie ではない。詳細は AGENTS.md と
-//! <https://github.com/steipete/CodexBar/blob/main/docs/antigravity.md>.
+//! Claude/Codex と違って Chrome Cookie ではない。1 と 3 は CodexBar に合わせている。詳細は
+//! AGENTS.md と <https://github.com/steipete/CodexBar/blob/main/docs/antigravity.md>.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Output, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::{Value, json};
 use wreq::{Client, StatusCode};
@@ -43,9 +48,21 @@ const LOCAL_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// プロセスと待受ポートの探索にも期限を設け、応答しない外部コマンドを終了させる。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// 情報量の多い local 経路を優先し、失敗時は OAuth remote にフォールバックする。
+/// 対応する版の `agy` があるときの、取得全体の上限。`lib.rs` の JOB_DEADLINE で打ち切られると
+/// 「timed out」としか残らないので、その 1 秒前に自分で終え、`agy` が失敗した理由を返す。
+const FETCH_TIMEOUT: Duration = crate::JOB_DEADLINE.saturating_sub(Duration::from_secs(1));
+/// `agy` の公式コマンドを打ち切って、OAuth の refresh と取得に残す時間。`agy` の 3 つのコマンドは
+/// 合わせて 6〜10 秒かかる(実測)ので、local 経路が上限まで待たされても終わる長さにする。
+const OAUTH_RESERVE: Duration = Duration::from_secs(4);
+/// 公式コマンドで読む `agy` の最低の版。1.5.28 で `login --status` が加わり、`usage --json` は
+/// 残量の不明な枠を「残り 0」と報告しなくなった。それより古い版には渡さない。`usage` を
+/// 知らない版で会話の依頼と解釈されると、表示するだけのつもりが利用枠を使う。
+const CLI_MIN_VERSION: [u64; 3] = [1, 5, 28];
+
+/// グループ別の枠を返す経路を優先し、どれも使えなければ OAuth remote にフォールバックする。
 /// 戻り値は model group ごとに 1 行。
 pub async fn fetch(api: &Client, cfg: Option<&AntigravityCfg>) -> Result<Vec<UsageRow>> {
+    let deadline = Instant::now() + FETCH_TIMEOUT;
     // local 経路は「速いか、すぐ諦めるか」のどちらかであるべき。ここで頭打ちにしないと、
     // 応答を返さない language_server にぶら下がった時間がそのまま OAuth の取り分を食い、
     // 有効な token があるのに fetch 全体が呼び出し側の deadline で失敗する。
@@ -54,7 +71,38 @@ pub async fn fetch(api: &Client, cfg: Option<&AntigravityCfg>) -> Result<Vec<Usa
     {
         return Ok(rows);
     }
-    oauth_fetch(api, cfg).await
+    let path = std::env::var_os("PATH");
+    let agy = agy_candidates(cfg, path.as_deref(), dirs::home_dir().as_deref());
+    let token = token_path(cfg);
+    cli_or_oauth(&agy, deadline, || oauth_fetch(api, token.as_deref())).await
+}
+
+/// `agy` のコマンドで読めなければ `oauth` を試し、どちらも失敗したら `agy` の理由を返す。
+async fn cli_or_oauth<F>(
+    agy: &[PathBuf],
+    deadline: Instant,
+    mut oauth: impl FnMut() -> F,
+) -> Result<Vec<UsageRow>>
+where
+    F: Future<Output = Result<Vec<UsageRow>>>,
+{
+    let limit = deadline
+        .saturating_duration_since(Instant::now())
+        .saturating_sub(OAUTH_RESERVE);
+    let reason = match cli_fetch(agy, limit).await {
+        Ok(Some(rows)) => return Ok(rows),
+        // 一時エラーは、呼び出し側が取得全体をやり直す。
+        Ok(None) => return oauth().await,
+        Err(reason) => reason,
+    };
+    // 取得全体をやり直すと `agy` をもう一度待つことになるので、一時エラーはここでやり直す。
+    let oauth = crate::fetch_with_retry(&crate::RETRY_BACKOFF, oauth);
+    match tokio::time::timeout_at(deadline.into(), oauth).await {
+        Ok(Ok(rows)) => Ok(rows),
+        // 今の `agy` はふだん token file を更新しない。OAuth の失敗はたいてい残った古い token の話で、
+        // 直し方の手がかりにならないので、`agy` の理由を見せる。
+        Ok(Err(_)) | Err(_) => Err(reason),
+    }
 }
 
 /// Antigravity を表示可能かどうか。token ファイルがあるか、`agy` が起動中なら true。
@@ -149,17 +197,19 @@ async fn local_post(local: &Client, url: &str, csrf_token: Option<&str>) -> Resu
     serde_json::from_str(&text).with_context(|| format!("parsing {url}"))
 }
 
-/// `RetrieveUserQuotaSummary` を model group ごとの `UsageRow` に変換する。
+/// `RetrieveUserQuotaSummary` か `agy usage --json` の group を `UsageRow` に変換する。
+/// 前者の項目名は camelCase、後者は snake_case で、表示名も `displayName` / `name` と異なる。
 fn parse_summary(v: &Value, email: Option<String>, plan: Option<String>) -> Result<Vec<UsageRow>> {
     let groups = v
         .pointer("/response/groups")
         .or_else(|| v.get("groups"))
         .and_then(|g| g.as_array())
-        .context("RetrieveUserQuotaSummary has no groups")?;
+        .context("quota summary has no groups")?;
     let mut rows = Vec::new();
     for g in groups {
         let label = g
             .get("displayName")
+            .or_else(|| g.get("name"))
             .and_then(|d| d.as_str())
             .map(short_group_label);
         let mut usage = Usage {
@@ -234,7 +284,11 @@ fn is_weekly(b: &Value) -> bool {
     if let Some(w) = b.get("window").and_then(|w| w.as_str()) {
         return w.to_ascii_lowercase().contains("week");
     }
-    if let Some(id) = b.get("bucketId").and_then(|i| i.as_str()) {
+    if let Some(id) = b
+        .get("bucketId")
+        .or_else(|| b.get("id"))
+        .and_then(|i| i.as_str())
+    {
         // `window` / `displayName` と同様に小文字へ揃えてから照合する。ここだけ素の
         // まま比べると `"WeeklyQuota"` のような id が週次と判定されず、displayName も
         // 読まずに末尾の時刻 fallback へ落ちる(v1internal は版ごとに表記が動く)。
@@ -246,7 +300,10 @@ fn is_weekly(b: &Value) -> bool {
             return false;
         }
     }
-    if let Some(name) = b.get("displayName").and_then(|n| n.as_str())
+    if let Some(name) = b
+        .get("displayName")
+        .or_else(|| b.get("name"))
+        .and_then(|n| n.as_str())
         && name.to_ascii_lowercase().contains("week")
     {
         return true;
@@ -273,11 +330,12 @@ fn bucket_to_window(b: &Value, kind: WindowKind) -> Option<Window> {
 fn remaining_fraction(b: &Value) -> Option<f64> {
     b.pointer("/remaining/remainingFraction")
         .or_else(|| b.get("remainingFraction"))
+        .or_else(|| b.get("remaining_fraction"))
         .and_then(Value::as_f64)
 }
 
 fn bucket_reset(b: &Value) -> Option<DateTime<Utc>> {
-    let reset = b.get("resetTime")?;
+    let reset = b.get("resetTime").or_else(|| b.get("reset_time"))?;
     if let Some(s) = reset.as_str() {
         return DateTime::parse_from_rfc3339(s)
             .ok()
@@ -310,7 +368,7 @@ fn short_group_label(display: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct LocalEndpoint {
     port: u16,
-    /// Antigravity.app / IDE は必須、`agy` CLI は不要。
+    /// Antigravity.app / IDE は必須。`agy` は HTTPS で待ち受ける 1.5.31 まで不要。
     csrf_token: Option<String>,
 }
 
@@ -350,15 +408,23 @@ async fn local_processes() -> Vec<LocalProcess> {
 }
 
 /// 同期の `.output()` は async の期限内でも実行スレッドを塞ぐので、非同期に待つ。
-/// 期限切れや呼び出し元のキャンセル時は、探索用の子プロセスも終了させる。
-async fn command_stdout(program: &str, args: &[&str], limit: Duration) -> Option<String> {
-    let output = tokio::process::Command::new(program)
+/// 期限切れや呼び出し元のキャンセル時は、子プロセスも終了させる。
+async fn command_output(program: impl AsRef<OsStr>, args: &[&str]) -> std::io::Result<Output> {
+    tokio::process::Command::new(program)
         .args(args)
+        // 起動元のディレクトリにある設定やプラグインを、`agy` に読ませない。
+        .current_dir("/")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .kill_on_drop(true)
-        .output();
-    let output = tokio::time::timeout(limit, output).await.ok()?.ok()?;
+        .output()
+        .await
+}
+
+async fn command_stdout(program: &str, args: &[&str], limit: Duration) -> Option<String> {
+    let output = tokio::time::timeout(limit, command_output(program, args))
+        .await
+        .ok()?
+        .ok()?;
     output
         .status
         .success()
@@ -463,15 +529,123 @@ fn parse_listen_ports(text: &str) -> Vec<u16> {
     ports
 }
 
+// ============================ `agy` の公式コマンド ============================
+
+/// 対応する版の `agy` のうち、最初の 1 つで読む。1 つも無ければ `None`。`limit` は、候補を
+/// 探すところから読み終えるまでの上限。
+async fn cli_fetch(candidates: &[PathBuf], limit: Duration) -> Result<Option<Vec<UsageRow>>> {
+    let fetch = async {
+        for agy in candidates {
+            if supports_usage(agy).await {
+                return cli_usage(agy).await.map(Some);
+            }
+        }
+        Ok(None)
+    };
+    tokio::time::timeout(limit, fetch)
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("`agy usage` timed out after {}s", limit.as_secs())))
+}
+
+/// `PATH`、公式インストーラーの導入先の順に、`agy` という名前のファイルを並べる。statusline の
+/// ように短い `PATH` で起動されても見つかるよう、導入先も見る。相対パスの要素は、起動元の
+/// ディレクトリに置かれた別の `agy` を実行しないよう飛ばす。
+///
+/// 設定で `token_path` を指定しているときは、1 つも返さない。`agy` は別のアカウントでサインイン
+/// しているかもしれないので、指定された token で取得する。
+fn agy_candidates(
+    cfg: Option<&AntigravityCfg>,
+    path: Option<&OsStr>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    if cfg.is_some_and(|cfg| cfg.token_path.is_some()) {
+        return found;
+    }
+    let locations = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .chain(home.map(|home| home.join(".local/bin")))
+        .filter(|dir| dir.is_absolute());
+    for agy in locations.map(|dir| dir.join("agy")) {
+        if agy.is_file() && !found.contains(&agy) {
+            found.push(agy);
+        }
+    }
+    found
+}
+
+/// 公式コマンドで読める版かどうか。実行できないものと、版を読み取れないものは使わない。
+/// Antigravity の IDE も `agy` という名前の起動コマンドを `PATH` に加えることがあり、`usage` を
+/// 渡すとファイル名と解釈されかねない。
+async fn supports_usage(agy: &Path) -> bool {
+    command_output(agy, &["--version"])
+        .await
+        .is_ok_and(|output| {
+            parse_version(&String::from_utf8_lossy(&output.stdout))
+                .is_some_and(|version| version >= CLI_MIN_VERSION)
+        })
+}
+
+/// サインインを確かめてから `usage` を呼ぶ。未サインインのまま進めて、使用量の表示で
+/// サインインの手続きを始めさせないため。
+async fn cli_usage(agy: &Path) -> Result<Vec<UsageRow>> {
+    let run = async |args: &[&str]| {
+        command_output(agy, args)
+            .await
+            .with_context(|| format!("running {}", agy.display()))
+    };
+    let login = run(&["login", "--status"]).await?;
+    ensure!(
+        login.status.success(),
+        "agy is not signed in — run `agy login`"
+    );
+    // `Signed in as you@example.com (Google OAuth).` の形。文面が変わっても枠は表示する。
+    let email = String::from_utf8_lossy(&login.stdout)
+        .split_whitespace()
+        .find(|word| word.contains('@'))
+        .map(str::to_string);
+    let usage = run(&["usage", "--json"]).await?;
+    if !usage.status.success() {
+        let stderr = String::from_utf8_lossy(&usage.stderr);
+        let reason = stderr.trim().trim_start_matches("Error: ");
+        bail!(
+            "`agy usage` failed: {}",
+            reason.chars().take(160).collect::<String>()
+        );
+    }
+    let usage: Value =
+        serde_json::from_slice(&usage.stdout).context("parsing `agy usage` output")?;
+    let data = usage
+        .pointer("/command/data")
+        .context("`agy usage` returned no quota data")?;
+    parse_summary(data, email, None)
+}
+
+/// `agy --version` の `1.6.4` を比較できる形にする。`1.7.0-beta` の接尾辞は見ない。版に続けて
+/// commit と CPU の種類を別の行に出すのは VS Code 系の起動コマンドなので、`None` にする。
+fn parse_version(text: &str) -> Option<[u64; 3]> {
+    let text = text.trim();
+    if text.contains('\n') {
+        return None;
+    }
+    let mut parts = text.split(['.', '-', '+']).map(str::parse);
+    Some([
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    ])
+}
+
 // ============================ リモート OAuth ============================
 
-async fn oauth_fetch(api: &Client, cfg: Option<&AntigravityCfg>) -> Result<Vec<UsageRow>> {
-    let path = token_path(cfg).context("no ~/.gemini Antigravity token found")?;
-    let mut tok = load_token(&path)
+async fn oauth_fetch(api: &Client, token: Option<&Path>) -> Result<Vec<UsageRow>> {
+    let path = token.context("no ~/.gemini Antigravity token found")?;
+    let mut tok = load_token(path)
         .with_context(|| format!("reading Antigravity token {}", path.display()))?;
 
     // 1 回の fetch で refresh は 1 度だけ(pixellab.rs / grok.rs と同じ制約)。refresh 済みの
-    // 経路で出た一時エラーに retryable marker を残すと、`main.rs` の `fetch_with_retry` が
+    // 経路で出た一時エラーに retryable marker を残すと、`lib.rs` の `fetch_with_retry` が
     // `fetch` ごとやり直し、ディスク上の(更新していない)token を読み直して同じ refresh を
     // 撃ち直す。expiry 起点で最大 4 回、401 が絡めば 1 回の呼び出しで 2 回撃つため合計 8 回に
     // なり、再試行のたびに local_fetch の 5 秒も積み上がって JOB_DEADLINE を食い潰す。
@@ -706,6 +880,302 @@ fn find_secret(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
+
+    /// `agy` の代わりに置くスクリプト。引数と作業ディレクトリを `agy.log` に残す。
+    fn fake_agy(dir: &TempDir, version: &str, login: &str, usage: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.write(
+            "agy",
+            format!(
+                "#!/bin/sh\necho \"$PWD $*\" >> \"$0.log\"\ncase \"$*\" in\n\
+                 --version) echo {version} ;;\n\
+                 'login --status') {login} ;;\n\
+                 'usage --json') {usage} ;;\n\
+                 *) exit 64 ;;\nesac\n"
+            ),
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn agy_calls(dir: &TempDir) -> String {
+        std::fs::read_to_string(dir.path().join("agy.log")).unwrap()
+    }
+
+    const SIGNED_IN: &str = "echo 'Signed in as you@example.com (Google OAuth).'";
+    /// `agy` を模したスクリプトが、混み合った環境でも終わる長さ。
+    const AMPLE: Duration = Duration::from_secs(30);
+    /// VS Code 系の起動コマンドは、版・commit・CPU の種類を 1 行ずつ返す。
+    const IDE_VERSION: &str = "1.107.0; echo 0ee08df0; echo arm64";
+
+    #[tokio::test]
+    async fn agy_command_reports_each_group_after_checking_version_and_sign_in() {
+        // `agy` 1.6.4 の実際の応答と同じ形。使い切った枠は 0 を省かずに返す。
+        let output = json!({
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [
+                {"name": "Gemini Models", "buckets": [{
+                    "id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                    "remaining_fraction": 0, "reset_time": "2026-12-31T15:29:24Z"
+                }]},
+                {"name": "Claude and GPT models", "buckets": [
+                    {"id": "other-weekly", "window": "weekly", "remaining_fraction": 0.75,
+                     "reset_time": "2026-12-30T00:00:00Z"},
+                    {"id": "other-5h", "window": "5h", "remaining_fraction": 0.5}
+                ]},
+                // 残量の無い枠だけの group は、0% と推測せずに飛ばす。
+                {"name": "Shared pool", "buckets": [{"id": "pool", "window": "weekly"}]}
+            ]}}
+        });
+        let dir = TempDir::new();
+        dir.write("usage.json", output.to_string());
+        let agy = fake_agy(&dir, "1.6.4", SIGNED_IN, "cat \"${0%/*}/usage.json\"");
+
+        let rows = cli_fetch(&[agy], AMPLE).await.unwrap().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].group_label.as_deref(), Some("Gemini"));
+        assert_eq!(rows[0].usage.email.as_deref(), Some("you@example.com"));
+        let gemini = rows[0].usage.long.as_ref().unwrap();
+        assert_eq!(gemini.kind, WindowKind::Weekly);
+        assert_eq!(gemini.used_percent, Some(100.0));
+        assert_eq!(
+            gemini.resets_at.unwrap().to_rfc3339(),
+            "2026-12-31T15:29:24+00:00"
+        );
+        assert_eq!(rows[1].group_label.as_deref(), Some("Claude&GPT"));
+        let long = rows[1].usage.long.as_ref().unwrap();
+        assert_eq!(long.used_percent, Some(25.0));
+        let short = rows[1].usage.short.as_ref().unwrap();
+        assert_eq!(short.kind, WindowKind::FiveHour);
+        assert_eq!(short.used_percent, Some(50.0));
+
+        // 起動元のディレクトリの設定を読ませないよう、必ず `/` で実行する。
+        assert_eq!(
+            agy_calls(&dir),
+            "/ --version\n/ login --status\n/ usage --json\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_command_is_not_asked_for_usage_when_unsupported_or_signed_out() {
+        // 古い版と、版の分からない出力では、`--version` より先へ進まない。
+        for version in ["1.5.27", "0.99.99", "unknown", "", IDE_VERSION] {
+            let dir = TempDir::new();
+            let agy = fake_agy(&dir, version, SIGNED_IN, "echo '{}'");
+            assert!(
+                cli_fetch(&[agy], AMPLE).await.unwrap().is_none(),
+                "{version}"
+            );
+            assert_eq!(agy_calls(&dir), "/ --version\n", "{version}");
+        }
+        // 未サインインなら、サインインの方法を添えて失敗する。
+        let dir = TempDir::new();
+        let agy = fake_agy(&dir, "1.5.28", "exit 1", "echo '{}'");
+        let error = cli_fetch(&[agy], AMPLE).await.unwrap_err().to_string();
+        assert!(error.contains("agy login"), "{error}");
+        assert_eq!(agy_calls(&dir), "/ --version\n/ login --status\n");
+    }
+
+    #[tokio::test]
+    async fn other_commands_named_agy_do_not_hide_the_supported_one() {
+        let [ide, old, supported, unused] = std::array::from_fn(|_| TempDir::new());
+        supported.write(
+            "usage.json",
+            r#"{"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
+                {"window": "weekly", "remaining_fraction": 0.25}]}]}}}"#,
+        );
+        let usage = "cat \"${0%/*}/usage.json\"";
+        let candidates = [
+            // 実行の許可が無いファイル。
+            ide.write("broken/agy", "#!/bin/sh\necho 1.6.4\n"),
+            fake_agy(&ide, IDE_VERSION, SIGNED_IN, usage),
+            fake_agy(&old, "1.5.27", SIGNED_IN, usage),
+            fake_agy(&supported, "1.5.28", SIGNED_IN, usage),
+            fake_agy(&unused, "1.6.4", SIGNED_IN, usage),
+        ];
+
+        let rows = cli_fetch(&candidates, AMPLE).await.unwrap().unwrap();
+        assert_eq!(
+            rows[0].usage.long.as_ref().unwrap().used_percent,
+            Some(75.0)
+        );
+        assert_eq!(agy_calls(&ide), "/ --version\n");
+        assert_eq!(agy_calls(&old), "/ --version\n");
+        assert!(agy_calls(&supported).ends_with("/ usage --json\n"));
+        assert!(!unused.path().join("agy.log").exists());
+    }
+
+    fn oauth_rows() -> Vec<UsageRow> {
+        vec![UsageRow {
+            group_label: Some("OAuth".to_string()),
+            usage: Usage::default(),
+        }]
+    }
+
+    #[tokio::test]
+    async fn a_stuck_agy_leaves_time_for_oauth() {
+        let dir = TempDir::new();
+        let agy = [fake_agy(&dir, "1.6.4", "exec sleep 30", "echo '{}'")];
+        let started = Instant::now();
+        let deadline = started + OAUTH_RESERVE + Duration::from_millis(500);
+        let rows = cli_or_oauth(&agy, deadline, || async { Ok(oauth_rows()) })
+            .await
+            .unwrap();
+        assert_eq!(rows[0].group_label.as_deref(), Some("OAuth"));
+        assert!(started.elapsed() < OAUTH_RESERVE);
+    }
+
+    #[tokio::test]
+    async fn oauth_failures_do_not_replace_the_reason_from_agy() {
+        let dir = TempDir::new();
+        let agy = [fake_agy(&dir, "1.6.4", "exit 1", "echo '{}'")];
+        let error = cli_or_oauth(&agy, Instant::now() + AMPLE, || async {
+            bail!("OAuth refresh failed")
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("agy login"), "{error:#}");
+
+        // OAuth が応答しないときも、呼び出し側の JOB_DEADLINE を待たずに `agy` の理由を返す。
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(300);
+        let error = cli_or_oauth(&agy, deadline, std::future::pending)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("`agy usage`"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn temporary_oauth_errors_are_retried_without_running_agy_again() {
+        let dir = TempDir::new();
+        let agy = [fake_agy(&dir, "1.6.4", "exit 1", "echo '{}'")];
+        let mut calls = 0;
+        let mut unavailable_once = || {
+            calls += 1;
+            let first = calls == 1;
+            async move {
+                if first {
+                    return Err(crate::http::retryable_error("HTTP 503".to_string()));
+                }
+                Ok(oauth_rows())
+            }
+        };
+        let rows = cli_or_oauth(&agy, Instant::now() + AMPLE, &mut unavailable_once).await;
+        assert_eq!(rows.unwrap()[0].group_label.as_deref(), Some("OAuth"));
+        assert_eq!(agy_calls(&dir), "/ --version\n/ login --status\n");
+        assert_eq!(calls, 2);
+
+        // 使える `agy` が無いときは、やり直すかどうかを呼び出し側に任せる。
+        let error = cli_or_oauth(&[], Instant::now() + AMPLE, || async {
+            Err(crate::http::retryable_error("HTTP 503".to_string()))
+        })
+        .await
+        .unwrap_err();
+        assert!(crate::http::is_retryable(&error), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn oauth_reports_a_missing_or_broken_token_file() {
+        let api = crate::test_support::http_client();
+        let error = oauth_fetch(&api, None).await.unwrap_err();
+        assert_eq!(error.to_string(), "no ~/.gemini Antigravity token found");
+        let dir = TempDir::new();
+        let broken = dir.write("token.json", "{");
+        let error = oauth_fetch(&api, Some(&broken)).await.unwrap_err();
+        assert!(
+            error.to_string().contains(&broken.display().to_string()),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_command_failures_keep_the_reason() {
+        for (usage, reason) in [
+            (
+                "echo 'Error: retrieving quota summary: offline' >&2; exit 1",
+                "`agy usage` failed: retrieving quota summary: offline",
+            ),
+            ("echo 'not json'", "parsing `agy usage` output"),
+            (
+                "echo '{\"status\":\"SUCCESS\"}'",
+                "`agy usage` returned no quota data",
+            ),
+        ] {
+            let dir = TempDir::new();
+            let agy = fake_agy(&dir, "1.6.4", SIGNED_IN, usage);
+            let error = cli_usage(&agy).await.unwrap_err();
+            assert_eq!(error.to_string(), reason);
+            // 同じ取得の中でやり直すと JOB_DEADLINE を使い切るので、再試行には回さない。
+            assert!(!crate::http::is_retryable(&error), "{error:#}");
+        }
+        let missing = cli_usage(Path::new("/nonexistent/agy")).await.unwrap_err();
+        assert!(
+            missing.to_string().contains("/nonexistent/agy"),
+            "{missing:#}"
+        );
+    }
+
+    #[test]
+    fn agy_is_searched_on_path_first_and_never_in_a_relative_directory() {
+        let dir = TempDir::new();
+        let home = dir.path().join("home");
+        let installed = dir.write("home/.local/bin/agy", "");
+        let first = dir.write("first/agy", "");
+        let second = dir.write("second/agy", "");
+        // 同名のディレクトリは実行ファイルではない。
+        std::fs::create_dir_all(dir.path().join("shadow/agy")).unwrap();
+        let path = std::env::join_paths(
+            ["shadow", "first", "second", "first"].map(|name| dir.path().join(name)),
+        )
+        .unwrap();
+        // 公式インストーラーの導入先は、PATH に無ければ最後に見る。
+        assert_eq!(
+            agy_candidates(None, Some(&path), Some(&home)),
+            [first.clone(), second, installed.clone()]
+        );
+        for path in [None, Some(OsStr::new("")), Some(OsStr::new("/nonexistent"))] {
+            assert_eq!(
+                agy_candidates(None, path, Some(&home)),
+                std::slice::from_ref(&installed)
+            );
+        }
+        // PATH にもあれば、同じファイルを 2 度は試さない。
+        let path = installed.parent().unwrap().as_os_str();
+        assert_eq!(agy_candidates(None, Some(path), Some(&home)), [installed]);
+
+        // 相対パスの要素は、実在しても起動元のディレクトリ次第で中身が変わるので使わない。
+        let cwd = std::env::current_dir().unwrap();
+        let root: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+        let relative = root.join(first.parent().unwrap().strip_prefix("/").unwrap());
+        assert!(relative.join("agy").is_file(), "{}", relative.display());
+        assert!(agy_candidates(None, Some(relative.as_os_str()), None).is_empty());
+        assert!(agy_candidates(None, None, None).is_empty());
+    }
+
+    #[test]
+    fn configured_token_path_turns_the_agy_command_off() {
+        let dir = TempDir::new();
+        dir.write("home/.local/bin/agy", "");
+        let home = dir.path().join("home");
+        let mut cfg = AntigravityCfg::default();
+        assert_eq!(agy_candidates(Some(&cfg), None, Some(&home)).len(), 1);
+        cfg.token_path = Some("/nonexistent/token".to_string());
+        assert!(agy_candidates(Some(&cfg), None, Some(&home)).is_empty());
+    }
+
+    #[test]
+    fn agy_versions_compare_numerically() {
+        assert_eq!(parse_version("1.6.4\n"), Some([1, 6, 4]));
+        assert_eq!(parse_version("1.7.0-beta.1"), Some([1, 7, 0]));
+        assert_eq!(parse_version("1.6"), None);
+        assert_eq!(parse_version("agy 1.6.4"), None);
+        assert_eq!(parse_version("1.107.0\n0ee08df0\narm64\n"), None);
+        assert_eq!(parse_version("1.107.0-insider\n0ee08df0\narm64\n"), None);
+        assert!(parse_version("1.10.0").unwrap() > CLI_MIN_VERSION);
+        assert!(parse_version("1.5.27").unwrap() < CLI_MIN_VERSION);
+    }
 
     #[tokio::test]
     async fn process_probe_captures_output_and_rejects_failure() {
@@ -761,10 +1231,15 @@ mod tests {
             LOCAL_REQUEST_TIMEOUT <= LOCAL_FETCH_TIMEOUT,
             "1 リクエストすら完了できない local 経路 deadline"
         );
-        // OAuth フォールバックに最低でも半分は残す。
+        // local 経路が上限まで待たされても、`agy` のコマンド(実測で最長 10 秒)が終わり、OAuth の
+        // 時間も残る。
         assert!(
-            LOCAL_FETCH_TIMEOUT * 2 <= crate::JOB_DEADLINE,
-            "local 経路が JOB_DEADLINE を食い尽くし、OAuth フォールバックが機能しない"
+            LOCAL_FETCH_TIMEOUT + Duration::from_secs(10) + OAUTH_RESERVE <= FETCH_TIMEOUT,
+            "応答しない language_server のせいで、後続の経路が時間切れになる"
+        );
+        assert!(
+            FETCH_TIMEOUT < crate::JOB_DEADLINE,
+            "JOB_DEADLINE が先に来て、`agy` の理由が残らない"
         );
     }
 
@@ -946,6 +1421,56 @@ mod tests {
         );
         assert!(parse_expiry(&json!({"expiry": "2026-06-12T15:06:32.244434+09:00"})) > 0);
         assert_eq!(parse_expiry(&json!({})), 0);
+    }
+
+    #[test]
+    fn token_files_of_both_shapes_load_and_incomplete_ones_name_the_missing_field() {
+        let dir = TempDir::new();
+        let nested = json!({"token": {
+            "access_token": "nested-access",
+            "refresh_token": "nested-refresh",
+            "expiry": "2026-06-12T15:06:32Z",
+        }});
+        let flat = json!({
+            "access_token": "flat-access",
+            "refresh_token": "flat-refresh",
+            "expiry_date": 1_700_000_000_000_i64,
+        });
+        let nested = load_token(&dir.write("nested", nested.to_string())).unwrap();
+        assert_eq!(nested.access, "nested-access");
+        assert_eq!(nested.refresh, "nested-refresh");
+        assert_eq!(nested.expiry, 1_781_276_792);
+        let flat = load_token(&dir.write("flat", flat.to_string())).unwrap();
+        assert_eq!(flat.access, "flat-access");
+        assert_eq!(flat.refresh, "flat-refresh");
+        assert_eq!(flat.expiry, 1_700_000_000);
+
+        for (document, reason) in [
+            (r#"{"refresh_token":"r"}"#, "token has no access_token"),
+            (
+                r#"{"token":{"access_token":"a"}}"#,
+                "token has no refresh_token",
+            ),
+            // 書き込みの途中で空になったファイル。
+            ("", "EOF"),
+        ] {
+            let error = load_token(&dir.write("broken", document)).err().unwrap();
+            assert!(error.to_string().contains(reason), "{document}: {error:#}");
+        }
+        assert!(load_token(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn configured_token_path_is_used_even_when_it_does_not_exist() {
+        // 打ち間違えたパスを黙って既定の場所に読み替えると、別のアカウントを表示しかねない。
+        let cfg = AntigravityCfg {
+            token_path: Some("/nonexistent/token".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            token_path(Some(&cfg)),
+            Some(PathBuf::from("/nonexistent/token"))
+        );
     }
 
     #[test]
