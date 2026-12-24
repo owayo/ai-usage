@@ -173,8 +173,25 @@ fn parse_manual_resets(v: &serde_json::Value, now: DateTime<Utc>) -> Option<Vec<
 }
 
 /// 短期スロットとみなす window duration の上限。5 時間枠に多少の余裕を見た値で、
-/// これを超える window は長期(週次)スロットへ回す。
+/// これを超える window は長期スロットへ回す。
 const SHORT_WINDOW_MAX_SECONDS: i64 = 8 * 3600;
+/// 長期スロットに入る window の種類を分ける上限。1 日・7 日・30 日の間に置く。
+const DAILY_WINDOW_MAX_SECONDS: i64 = 2 * 86_400;
+const WEEKLY_WINDOW_MAX_SECONDS: i64 = 14 * 86_400;
+
+/// window duration から実際の周期を決める。ChatGPT の Free / Go は 30 日枠だけを返すため、
+/// 長い window を一律に週次とすると `1w` と誤表示し、残り時間の警告色も週次の基準になる。
+fn window_kind(seconds: i64) -> WindowKind {
+    if seconds <= SHORT_WINDOW_MAX_SECONDS {
+        WindowKind::FiveHour
+    } else if seconds <= DAILY_WINDOW_MAX_SECONDS {
+        WindowKind::Daily
+    } else if seconds <= WEEKLY_WINDOW_MAX_SECONDS {
+        WindowKind::Weekly
+    } else {
+        WindowKind::Monthly
+    }
+}
 
 /// `rate_limit` の primary / secondary window を、**JSON 上の位置ではなく window duration**
 /// で短期 / 長期スロットに振り分ける。どちらが 5 時間枠かは応答の順序に依存しないため、
@@ -192,24 +209,20 @@ fn classify_windows(rate: Option<&serde_json::Value>) -> (Option<Window>, Option
         // duration が欠落 / null の window を「0 秒 = 短期」と見なさない。0 に倒すと
         // 週次枠が 5h スロットへ入り、使用率が誤ったラベルで表示される。duration が
         // 読めないときだけ、従来どおり JSON 上の位置へ fallback する。
-        let is_short = match w
+        let kind = match w
             .get("limit_window_seconds")
             .and_then(serde_json::Value::as_i64)
         {
-            Some(secs) => secs <= SHORT_WINDOW_MAX_SECONDS,
-            None => key == "primary_window",
-        };
-        let kind = if is_short {
-            WindowKind::FiveHour
-        } else {
-            WindowKind::Weekly
+            Some(seconds) => window_kind(seconds),
+            None if key == "primary_window" => WindowKind::FiveHour,
+            None => WindowKind::Weekly,
         };
         // used_percent が読めない window は、すでに埋まったスロットを壊さずに読み飛ばす。
         // 無条件代入だと、後続 window の None が先に解析済みの window を消してしまう。
         let Some(window) = parse_window(w, kind) else {
             continue;
         };
-        if is_short {
+        if kind == WindowKind::FiveHour {
             short = Some(window);
         } else {
             long = Some(window);
@@ -437,16 +450,58 @@ mod tests {
     }
 
     #[test]
-    fn classify_windows_boundary_is_eight_hours_inclusive() {
-        // 8 時間ちょうどは短期、1 秒でも超えれば長期。境界値そのものを固定したいので、
-        // 実装側の定数ではなくリテラルで書く(定数を動かしたらこのテストが落ちる)。
-        let boundary = json!({
-            "primary_window": {"limit_window_seconds": 28_800, "used_percent": 1.0},
-            "secondary_window": {"limit_window_seconds": 28_801, "used_percent": 2.0},
+    fn classify_windows_labels_the_only_window_of_free_and_go_plans_as_monthly() {
+        // Free / Go の実応答の形。primary に 30 日枠だけが入り、secondary は null になる。
+        // 週次とみなすと `1w` と表示され、リセットは約 1 か月先という矛盾した行になる。
+        let rate = json!({
+            "allowed": true,
+            "limit_reached": false,
+            "primary_window": {
+                "used_percent": 57,
+                "limit_window_seconds": 2_592_000,
+                "reset_after_seconds": 1_992_201,
+                "reset_at": 1_790_626_907,
+            },
+            "secondary_window": null,
         });
-        let (short, long) = classify_windows(Some(&boundary));
-        assert_eq!(short.unwrap().kind, WindowKind::FiveHour);
-        assert_eq!(long.unwrap().kind, WindowKind::Weekly);
+        let (short, long) = classify_windows(Some(&rate));
+        assert!(short.is_none(), "30 日枠は短期スロットに入らない");
+        let long = long.expect("30 日枠は長期スロットに入る");
+        assert_eq!(long.kind, WindowKind::Monthly);
+        assert_eq!(long.used_percent, Some(57.0));
+        assert_eq!(long.resets_at.unwrap().timestamp(), 1_790_626_907);
+    }
+
+    #[test]
+    fn classify_windows_boundaries_are_inclusive() {
+        // 境界値そのものを固定したいので、実装側の定数ではなくリテラルで書く
+        // (定数を動かしたらこのテストが落ちる)。
+        for (seconds, kind) in [
+            (18_000, WindowKind::FiveHour),
+            (28_800, WindowKind::FiveHour),
+            (28_801, WindowKind::Daily),
+            (86_400, WindowKind::Daily),
+            (172_800, WindowKind::Daily),
+            (172_801, WindowKind::Weekly),
+            (604_800, WindowKind::Weekly),
+            (1_209_600, WindowKind::Weekly),
+            (1_209_601, WindowKind::Monthly),
+            (2_592_000, WindowKind::Monthly),
+        ] {
+            let rate = json!({
+                "primary_window": {"limit_window_seconds": seconds, "used_percent": 1.0},
+            });
+            let (short, long) = classify_windows(Some(&rate));
+            // 短期スロットに入るのは 5 時間枠だけ。
+            let window = if kind == WindowKind::FiveHour {
+                assert!(long.is_none(), "{seconds}");
+                short
+            } else {
+                assert!(short.is_none(), "{seconds}");
+                long
+            };
+            assert_eq!(window.unwrap().kind, kind, "{seconds}");
+        }
     }
 
     #[test]
